@@ -1,0 +1,8 @@
+.env
+envedour-music
+envedour-music-arm64
+spotiflac-bot
+spotiflac-bot-arm64
+*.tar.gz
+log.txt
+prompt*.txt
