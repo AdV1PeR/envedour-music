@@ -84,6 +84,9 @@ func main() {
 		if query == "" {
 			return c.Send("Usage: /yt <query> — например: /yt код гиас")
 		}
+		if searchOnCooldown(c) {
+			return c.Send("⏳ Подожди пару секунд между поисками.")
+		}
 		return showYTPicker(c, b, "", "", 0, query)
 	}))
 
@@ -514,6 +517,30 @@ func userAllowed(c telebot.Context) bool {
 	return sender != nil && allowedUserIDs[sender.ID]
 }
 
+// searchRateLimit is the minimum interval between two searches from the same
+// user. A public bot shares one Spotify/web-token identity, so one spammy
+// user would otherwise get the whole house IP rate-limited.
+const searchRateLimit = 5 * time.Second
+
+var (
+	lastSearchAt   = make(map[int64]time.Time)
+	lastSearchAtMu sync.Mutex
+)
+
+func searchOnCooldown(c telebot.Context) bool {
+	sender := c.Sender()
+	if sender == nil {
+		return false
+	}
+	lastSearchAtMu.Lock()
+	defer lastSearchAtMu.Unlock()
+	if wait := searchRateLimit - time.Since(lastSearchAt[sender.ID]); wait > 0 {
+		return true
+	}
+	lastSearchAt[sender.ID] = time.Now()
+	return false
+}
+
 // guarded wraps a handler with the allowlist check. When no allowlist is
 // configured, it logs the sender id so the owner can discover their own id
 // and fill ALLOWED_USER_IDS.
@@ -522,6 +549,9 @@ func guarded(h telebot.HandlerFunc) telebot.HandlerFunc {
 		sender := c.Sender()
 		if len(allowedUserIDs) == 0 && sender != nil && !loggedSender[sender.ID] {
 			log.Printf("update from user id %d (@%s) — add to ALLOWED_USER_IDS to restrict the bot", sender.ID, sender.Username)
+			if len(loggedSender) >= loggedSenderCap {
+				loggedSender = make(map[int64]bool) // bounded: re-announce on cap
+			}
 			loggedSender[sender.ID] = true
 		}
 		if !userAllowed(c) {
@@ -531,10 +561,16 @@ func guarded(h telebot.HandlerFunc) telebot.HandlerFunc {
 	}
 }
 
-// loggedSender remembers which ids were already announced in the log.
+// loggedSender remembers which ids were already announced in the log. A
+// public bot can see many unique senders, so the map is capped.
 var loggedSender = make(map[int64]bool)
 
+const loggedSenderCap = 512
+
 func handleSearch(c telebot.Context, b *telebot.Bot, sc *spotify.SpotifyClient, query string) error {
+	if searchOnCooldown(c) {
+		return c.Send("⏳ Подожди пару секунд между поисками — не хочу ловить бан по IP.")
+	}
 	return showUniversalResults(c, b, sc, query)
 }
 
