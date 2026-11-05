@@ -181,6 +181,19 @@ func (s *SoulseekClient) apiGet(path string, out interface{}) error {
 	return json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(out)
 }
 
+func (s *SoulseekClient) apiDelete(path string) {
+	req, err := http.NewRequest(http.MethodDelete, s.apiURL+path, nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("X-API-Key", s.apiKey)
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return
+	}
+	resp.Body.Close()
+}
+
 // search polls a slskd search until it leaves the InProgress state and returns
 // the flattened candidate files together with the number of peer responses.
 func (s *SoulseekClient) search(track SoulseekTrack) ([]slskFile, int, error) {
@@ -224,6 +237,9 @@ func (s *SoulseekClient) search(track SoulseekTrack) ([]slskFile, int, error) {
 	if err := s.apiGet("/api/v0/searches/"+url.PathEscape(searchID)+"/responses", &responses); err != nil {
 		return nil, 0, err
 	}
+	// Harvested: remove the search record from slskd so its memory does not
+	// grow over a long-running instance.
+	s.apiDelete("/api/v0/searches/" + url.PathEscape(searchID))
 	files := make([]slskFile, 0, len(responses)*4)
 	for _, r := range responses {
 		for _, raw := range r.Files {
@@ -377,7 +393,7 @@ func (s *SoulseekClient) locateFile(baseName string, expectedSize int64) (string
 			continue
 		}
 		if len(found) == 0 {
-			lastErr = fmt.Errorf("completed download %q not found in %s", baseName, s.downloadsDir)
+			lastErr = fmt.Errorf("completed download %q not found in slskd downloads", baseName)
 			continue
 		}
 		// Several peers may have supplied the same file name; take the newest.
@@ -390,7 +406,7 @@ func (s *SoulseekClient) locateFile(baseName string, expectedSize int64) (string
 		return newest, nil
 	}
 	if lastErr == nil {
-		lastErr = fmt.Errorf("completed download %q not found in %s", baseName, s.downloadsDir)
+		lastErr = fmt.Errorf("completed download %q not found in slskd downloads", baseName)
 	}
 	return "", lastErr
 }
@@ -404,12 +420,12 @@ func newerFile(a, b string) bool {
 	return ia.ModTime().After(ib.ModTime())
 }
 
-// moveFile relocates the download to the bot's temp directory, falling back to
-// copy+delete when rename crosses a filesystem boundary.
+// moveFile copies the download to the bot's temp directory and removes the
+// original best-effort. A plain rename races with a second pipeline
+// harvesting the same completed transfer: both locateFile calls find the file,
+// the first rename moves it away, and the second fails with ENOENT. Copying
+// degrades gracefully in that case.
 func moveFile(src, dst string) error {
-	if err := os.Rename(src, dst); err == nil {
-		return nil
-	}
 	in, err := os.Open(src)
 	if err != nil {
 		return err

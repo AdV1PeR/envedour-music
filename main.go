@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -26,6 +28,8 @@ import (
 func main() {
 	// Load .env file if it exists
 	_ = godotenv.Load()
+	sweepOrphanTempDirs()
+	sweepSlskDownloads()
 
 	token := os.Getenv("TELEGRAM_BOT_TOKEN")
 	if token == "" {
@@ -50,12 +54,41 @@ func main() {
 
 	spotifyClient := spotify.NewSpotifyClient()
 
-	b.Handle("/start", func(c telebot.Context) error {
-		return c.Send("Send me a track link from Spotify, Apple Music, Deezer, YouTube, SoundCloud, Yandex Music and more — or type a query to search.")
-	})
+	b.Handle("/start", guarded(func(c telebot.Context) error {
+		return c.Send("Привет! Пришли ссылку на трек или альбом (Spotify, Apple Music, Deezer, YouTube, SoundCloud, Яндекс Музыка и др.) или просто напиши название — поищу везде.\n\n/help — все команды.")
+	}))
+
+	// /find <query> — explicit universal search alias.
+	b.Handle("/find", guarded(func(c telebot.Context) error {
+		query := strings.TrimSpace(c.Message().Payload)
+		if query == "" {
+			return c.Send("Usage: /find <query> — универсальный поиск: Spotify + YouTube + SoundCloud.")
+		}
+		return handleSearch(c, b, spotifyClient, query)
+	}))
+
+	// /album <query> — find an album and download it as a ZIP or one track
+	// per message.
+	b.Handle("/album", guarded(func(c telebot.Context) error {
+		return handleAlbumSearchCommand(c, b, strings.TrimSpace(c.Message().Payload))
+	}))
+
+	// /help — full command reference.
+	b.Handle("/help", guarded(func(c telebot.Context) error {
+		return c.Send(helpText)
+	}))
+
+	// /yt <query> — platform search without any Spotify track involved.
+	b.Handle("/yt", guarded(func(c telebot.Context) error {
+		query := strings.TrimSpace(c.Message().Payload)
+		if query == "" {
+			return c.Send("Usage: /yt <query> — например: /yt код гиас")
+		}
+		return showYTPicker(c, b, "", "", 0, query)
+	}))
 
 	// Handle Text (Link or Search)
-	b.Handle(telebot.OnText, func(c telebot.Context) error {
+	b.Handle(telebot.OnText, guarded(func(c telebot.Context) error {
 		msg := strings.TrimSpace(c.Text())
 		if msg == "" {
 			return nil
@@ -66,16 +99,19 @@ func main() {
 			return handleLink(c, b, spotifyClient, msg)
 		}
 		if link := firstURL(msg); link != "" {
+			if isAlbumLink(link) {
+				return handleAlbumLink(c, b, link)
+			}
 			if isYouTubeURL(link) {
 				return handleYouTubeLink(c, b, link)
 			}
 			return handleOtherLink(c, b, spotifyClient, link)
 		}
 		return handleSearch(c, b, spotifyClient, msg)
-	})
+	}))
 
 	// Handle Callbacks
-	b.Handle(telebot.OnCallback, func(c telebot.Context) error {
+	b.Handle(telebot.OnCallback, guarded(func(c telebot.Context) error {
 		// Always respond to stop the spinner
 		defer c.Respond()
 
@@ -87,6 +123,13 @@ func main() {
 		}
 		action := parts[0]
 		id := parts[1]
+		rest := strings.Join(parts[1:], "|") // multi-field payloads (gen|idx)
+
+		// Spotify ids are 22 base62 chars; everything else in callback data
+		// is an index the handlers bounds-check themselves.
+		if (action == "sel" || action == "dl" || action == "yts") && !spotifyIDRegex.MatchString(id) {
+			return c.Respond(&telebot.CallbackResponse{Text: "Некорректный идентификатор."})
+		}
 
 		switch action {
 		case "sel":
@@ -96,58 +139,322 @@ func main() {
 		case "pre":
 			return handlePreviewCallback(c, b, spotifyClient, id)
 		case "page":
-			return handlePageCallback(c, b, spotifyClient, id)
+			return handlePageCallback(c, b, rest)
 		case "yts":
 			return handleYouTubeSearchCallback(c, b, spotifyClient, id)
 		case "ytp":
-			return handleYouTubePickCallback(c, b, id)
+			return handleYouTubePickCallback(c, b, rest)
+		case "fp":
+			return handleFoundPickCallback(c, b, rest)
+		case "albgo":
+			return handleAlbumGoCallback(c, b, id)
+		case "albzip":
+			return handleAlbumDeliveryCallback(c, b, "zip")
+		case "albseq":
+			return handleAlbumDeliveryCallback(c, b, "seq")
 		default:
 			log.Printf("Unknown callback action: %s", action)
 		}
 		return nil
-	})
+	}))
 
 	fmt.Println("Bot started...")
 	b.Start()
 }
 
-// Simple in-memory store for user queries (ChatID -> Query). telebot handles
-// updates concurrently, so the map needs a mutex. Entries expire so the map
-// cannot grow without bound on a long-running box.
-const userQueryTTL = 30 * time.Minute
+// sweepOrphanTempDirs removes download temp dirs left behind by a crash or an
+// OOM kill (the per-request defer never runs in that case).
+// sweepSlskDownloads removes harvested files older than SLSKD_KEEP_DAYS
+// (default 7, 0 disables) so the shared folder does not grow forever.
+func sweepSlskDownloads() {
+	dir := strings.TrimSpace(os.Getenv("SLSKD_DOWNLOADS_DIR"))
+	if dir == "" {
+		return
+	}
+	keepDays := 7
+	if raw := strings.TrimSpace(os.Getenv("SLSKD_KEEP_DAYS")); raw != "" {
+		if parsed, err := strconv.Atoi(raw); err == nil {
+			keepDays = parsed
+		}
+	}
+	if keepDays <= 0 {
+		return
+	}
+	cutoff := time.Now().AddDate(0, 0, -keepDays)
+	for _, dirToSweep := range []string{dir, filepath.Join(filepath.Dir(dir), "slskd-incomplete")} {
+		filepath.WalkDir(dirToSweep, func(path string, entry os.DirEntry, err error) error {
+			if err != nil || entry.IsDir() {
+				return nil
+			}
+			if info, infoErr := entry.Info(); infoErr == nil && info.ModTime().Before(cutoff) {
+				if rmErr := os.Remove(path); rmErr == nil {
+					log.Printf("swept old slskd file %s", filepath.Base(path))
+				}
+			}
+			return nil
+		})
+	}
+}
 
-type queryEntry struct {
-	query string
-	at    time.Time
+func sweepOrphanTempDirs() {
+	base := strings.TrimSpace(os.Getenv("ENVEDOUR_TMPDIR"))
+	if base == "" {
+		base = "/var/tmp"
+	}
+	entries, err := os.ReadDir(base)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "envedour-music-") {
+			continue
+		}
+		info, err := entry.Info()
+		if err == nil && time.Since(info.ModTime()) > 24*time.Hour {
+			os.RemoveAll(filepath.Join(base, entry.Name()))
+			log.Printf("swept orphan temp dir %s", entry.Name())
+		}
+	}
+}
+
+// ---- Universal search ----
+
+// foundTrack is one row of a universal search result. Kind "spotify" rows run
+// the full download chain; "direct" rows download the exact media upload.
+type foundTrack struct {
+	Kind        string
+	Platform    string
+	ID          string
+	Artist      string
+	Title       string
+	DurationSec int
+	Duration    string // pre-formatted, Spotify rows only
+	URL         string
+}
+
+const (
+	foundStoreTTL  = time.Hour
+	searchCacheTTL = 10 * time.Minute
+	rowsPerPage    = 8
+	maxFoundTracks = 14
+)
+
+type foundStoreEntry struct {
+	gen     int64
+	query   string
+	tracks  []foundTrack
+	expires time.Time
+}
+
+type searchCacheEntry struct {
+	tracks  []foundTrack
+	expires time.Time
 }
 
 var (
-	userQueries   = make(map[int64]queryEntry)
-	userQueriesMu sync.RWMutex
+	foundStore    = make(map[int64]foundStoreEntry)
+	foundStoreMu  sync.Mutex
+	searchCache   = make(map[string]searchCacheEntry)
+	searchCacheMu sync.Mutex
 )
 
-func setUserQuery(chatID int64, query string) {
-	now := time.Now()
-	userQueriesMu.Lock()
-	userQueries[chatID] = queryEntry{query: query, at: now}
-	// Sweep expired entries on insert; the map stays small, O(n) is fine.
-	for id, e := range userQueries {
-		if now.Sub(e.at) > userQueryTTL {
-			delete(userQueries, id)
+var foundGen int64
+
+// setFoundTracks stores results under a new generation: buttons rendered by
+// an older search embed an older generation and stop resolving once a newer
+// search overwrites the store — otherwise old-row taps download whatever now
+// sits at that index.
+func setFoundTracks(chatID int64, query string, tracks []foundTrack) int64 {
+	foundStoreMu.Lock()
+	defer foundStoreMu.Unlock()
+	foundGen++
+	for id, e := range foundStore {
+		if time.Now().After(e.expires) {
+			delete(foundStore, id)
 		}
 	}
-	userQueriesMu.Unlock()
+	foundStore[chatID] = foundStoreEntry{
+		gen: foundGen, query: query, tracks: tracks, expires: time.Now().Add(foundStoreTTL),
+	}
+	return foundGen
 }
 
-func getUserQuery(chatID int64) (string, bool) {
-	userQueriesMu.RLock()
-	entry, ok := userQueries[chatID]
-	userQueriesMu.RUnlock()
-	if !ok || time.Since(entry.at) > userQueryTTL {
-		return "", false
+// getFoundTracks returns the stored results with the query and generation
+// that produced them.
+func getFoundTracks(chatID int64) ([]foundTrack, string, int64, bool) {
+	foundStoreMu.Lock()
+	defer foundStoreMu.Unlock()
+	entry, ok := foundStore[chatID]
+	if !ok || time.Now().After(entry.expires) {
+		return nil, "", 0, false
 	}
-	return entry.query, true
+	return entry.tracks, entry.query, entry.gen, true
 }
+
+// universalSearch fans the query out to every source concurrently: the
+// Spotify catalog (drives the full download chain) plus YouTube and
+// SoundCloud flat searches (direct downloads). Results are merged, deduped
+// and ordered by relevance. Identical queries are served from cache.
+func universalSearch(sc *spotify.SpotifyClient, query string) ([]foundTrack, error) {
+	cacheKey := strings.ToLower(strings.TrimSpace(query))
+	searchCacheMu.Lock()
+	if entry, ok := searchCache[cacheKey]; ok && time.Now().Before(entry.expires) {
+		searchCacheMu.Unlock()
+		return entry.tracks, nil
+	}
+	searchCacheMu.Unlock()
+
+	var (
+		wg          sync.WaitGroup
+		spotifyMu   sync.Mutex
+		spotifyRows []spotify.SearchResult
+		spotifyErr  error
+		directRows  []downloader.YTCandidate
+		directErr   error
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		rows, err := sc.Search(query, 0)
+		spotifyMu.Lock()
+		spotifyRows, spotifyErr = rows, err
+		spotifyMu.Unlock()
+	}()
+	go func() {
+		defer wg.Done()
+		rows, err := downloader.NewYouTubeDownloaderFromEnv().SearchAllPlatforms(query, 6)
+		spotifyMu.Lock()
+		directRows, directErr = rows, err
+		spotifyMu.Unlock()
+	}()
+	wg.Wait()
+
+	if spotifyErr != nil {
+		log.Printf("universal search: spotify failed: %v", spotifyErr)
+	}
+	if directErr != nil {
+		log.Printf("universal search: youtube/soundcloud failed: %v", directErr)
+	}
+	if len(spotifyRows) == 0 && len(directRows) == 0 {
+		return nil, fmt.Errorf("no results on any platform: %v / %v", spotifyErr, directErr)
+	}
+
+	tracks := mergeFoundTracks(queryTokenList(query), spotifyRows, directRows)
+	if len(tracks) == 0 {
+		return nil, fmt.Errorf("no usable results for %q", query)
+	}
+
+	searchCacheMu.Lock()
+	for key, e := range searchCache {
+		if time.Now().After(e.expires) {
+			delete(searchCache, key)
+		}
+	}
+	if len(searchCache) >= 200 { // hard cap: 4KB queries x 200 is bounded RAM
+		for key := range searchCache {
+			delete(searchCache, key)
+			break
+		}
+	}
+	searchCache[cacheKey] = searchCacheEntry{tracks: tracks, expires: time.Now().Add(searchCacheTTL)}
+	searchCacheMu.Unlock()
+	return tracks, nil
+}
+
+// mergeFoundTracks combines catalog rows and direct rows: Spotify first
+// (equal scores favored — they run the lossless-capable chain), then direct
+// rows by relevance. Cross-platform duplicates of the same upload are not
+// deduped (they are different uploads), but identical platform entries are.
+func mergeFoundTracks(queryTokens []string, spotifyRows []spotify.SearchResult, directRows []downloader.YTCandidate) []foundTrack {
+
+	type scored struct {
+		track foundTrack
+		score int
+	}
+	var scoredRows []scored
+	seen := make(map[string]bool)
+
+	for _, r := range spotifyRows {
+		track := foundTrack{
+			Kind: "spotify", Platform: "spotify", ID: r.ID,
+			Artist: r.Artists, Title: r.Name, Duration: r.Duration,
+		}
+		key := "spotify|" + strings.ToLower(r.ID)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		score := tokenOverlap(queryTokens, track.Artist+" "+track.Title) + 2
+		scoredRows = append(scoredRows, scored{track: track, score: score})
+	}
+
+	for _, cand := range directRows {
+		track := foundTrack{
+			Kind: "direct", Platform: cand.Platform, ID: cand.ID,
+			Title: cand.Title, DurationSec: cand.DurationSec, URL: cand.URL,
+		}
+		key := cand.Platform + "|" + strings.ToLower(normalizeSearchKey(cand.Title)) + "|" + strconv.Itoa(cand.DurationSec)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		score := tokenOverlap(queryTokens, cand.Title)
+		scoredRows = append(scoredRows, scored{track: track, score: score})
+	}
+
+	sort.SliceStable(scoredRows, func(i, j int) bool { return scoredRows[i].score > scoredRows[j].score })
+	tracks := make([]foundTrack, 0, len(scoredRows))
+	for _, s := range scoredRows {
+		if len(tracks) >= maxFoundTracks {
+			break
+		}
+		tracks = append(tracks, s.track)
+	}
+	return tracks
+}
+
+// queryTokenList splits the query into significant lowercase tokens.
+func queryTokenList(query string) []string {
+	return strings.Fields(strings.ToLower(query))
+}
+
+// tokenOverlap counts how many query tokens appear in the text (substring
+// match, so «гиас» covers «Гиаса»).
+func tokenOverlap(queryTokens []string, text string) int {
+	if len(queryTokens) == 0 {
+		return 0
+	}
+	lower := strings.ToLower(text)
+	score := 0
+	for _, token := range queryTokens {
+		if strings.Contains(lower, token) {
+			score++
+		}
+	}
+	return score
+}
+
+func normalizeSearchKey(s string) string {
+	return strings.Join(strings.Fields(strings.ToLower(s)), " ")
+}
+
+var spotifyIDRegex = regexp.MustCompile(`^[A-Za-z0-9]{22}$`)
+
+const helpText = `/help — эта справка
+
+Ссылкой присылай:
+• трек (Spotify, Apple Music, Deezer, YouTube, SoundCloud, Яндекс Музыка…) — скачаю лучший вариант: FLAC из Soulseek, иначе MP3 320 с YouTube
+• альбом или плейлист — соберу трек-лист и предложу доставку: 📦 ZIP без сжатия или 📨 треки по очереди в чат
+
+Команды:
+/find <запрос> — универсальный поиск: Spotify + YouTube + SoundCloud одним списком
+/yt <запрос> — поиск только по YouTube и SoundCloud (для треков, удалённых из стримингов)
+/album <запрос> — найти альбом и скачать его целиком
+
+В чате:
+• [SP] — официальный каталог: открывает меню скачивания
+• [YT] / [SC] — конкретная загрузка на площадке: качается одним тапом
+• у каждого трека проставляются исполнитель, обложка и длительность`
 
 // dlSem bounds heavy download pipelines (Soulseek/YouTube + ffmpeg). Two run
 // concurrently: each peaks at ~300-400 MB (yt-dlp + deno + ffmpeg), which
@@ -155,66 +462,174 @@ func getUserQuery(chatID int64) (string, bool) {
 // wait in a visible queue instead of racing ffmpeg against ffmpeg.
 var dlSem = make(chan struct{}, 2)
 
-func handleSearch(c telebot.Context, b *telebot.Bot, sc *spotify.SpotifyClient, query string) error {
-	setUserQuery(c.Chat().ID, query)
-	return showSearchResults(c, b, sc, query, 0)
+// allowedUserIDs is filled from ALLOWED_USER_IDS (comma-separated Telegram
+// user ids). When the variable is empty the bot stays open to everyone.
+var allowedUserIDs = func() map[int64]bool {
+	allowed := make(map[int64]bool)
+	for _, field := range strings.Split(strings.TrimSpace(os.Getenv("ALLOWED_USER_IDS")), ",") {
+		if id, err := strconv.ParseInt(strings.TrimSpace(field), 10, 64); err == nil && id != 0 {
+			allowed[id] = true
+		}
+	}
+	return allowed
+}()
+
+// acquireDownloadSlot takes one of the pipeline slots, showing a live queue
+// wait (elapsed seconds) on the status message while both slots are busy.
+// The returned release func must be called when the pipeline finishes.
+func acquireDownloadSlot(b *telebot.Bot, statusMsg *telebot.Message, busyText string) (release func()) {
+	select {
+	case dlSem <- struct{}{}:
+		return func() { <-dlSem }
+	default:
+	}
+	_, _ = b.Edit(statusMsg, busyText+"\n⏳ Все конвейеры заняты — жду очереди...", &telebot.ReplyMarkup{})
+
+	done := make(chan struct{})
+	go func() {
+		dlSem <- struct{}{}
+		close(done)
+	}()
+
+	waited := 0
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-done:
+			return func() { <-dlSem }
+		case <-ticker.C:
+			waited += 5
+			_, _ = b.Edit(statusMsg, fmt.Sprintf("%s\n⏳ Жду очереди: %d сек...", busyText, waited), &telebot.ReplyMarkup{})
+		}
+	}
 }
 
-func showSearchResults(c telebot.Context, b *telebot.Bot, sc *spotify.SpotifyClient, query string, offset int) error {
-	if offset < 0 {
-		offset = 0
+// userAllowed gates handlers when an allowlist is configured.
+func userAllowed(c telebot.Context) bool {
+	if len(allowedUserIDs) == 0 {
+		return true
 	}
-	results, err := sc.Search(query, offset)
+	sender := c.Sender()
+	return sender != nil && allowedUserIDs[sender.ID]
+}
+
+// guarded wraps a handler with the allowlist check. When no allowlist is
+// configured, it logs the sender id so the owner can discover their own id
+// and fill ALLOWED_USER_IDS.
+func guarded(h telebot.HandlerFunc) telebot.HandlerFunc {
+	return func(c telebot.Context) error {
+		sender := c.Sender()
+		if len(allowedUserIDs) == 0 && sender != nil && !loggedSender[sender.ID] {
+			log.Printf("update from user id %d (@%s) — add to ALLOWED_USER_IDS to restrict the bot", sender.ID, sender.Username)
+			loggedSender[sender.ID] = true
+		}
+		if !userAllowed(c) {
+			return c.Send("⛔️ Бот приватный — доступ только для владельца.")
+		}
+		return h(c)
+	}
+}
+
+// loggedSender remembers which ids were already announced in the log.
+var loggedSender = make(map[int64]bool)
+
+func handleSearch(c telebot.Context, b *telebot.Bot, sc *spotify.SpotifyClient, query string) error {
+	return showUniversalResults(c, b, sc, query)
+}
+
+// showUniversalResults runs the universal search and renders one merged list:
+// [SP] rows open the per-track menu, [YT]/[SC] rows download the exact upload
+// with a single tap.
+func showUniversalResults(c telebot.Context, b *telebot.Bot, sc *spotify.SpotifyClient, query string) error {
+	progress, err := b.Send(c.Chat(), fmt.Sprintf("🔎 Ищу %q везде: Spotify, YouTube, SoundCloud...", query))
 	if err != nil {
-		return c.Send(fmt.Sprintf("❌ Search failed: %v", err))
+		return err
 	}
 
-	if len(results) == 0 {
-		return c.Send("No results found.")
+	tracks, searchErr := universalSearch(sc, query)
+	if searchErr != nil {
+		_, _ = b.Edit(progress, fmt.Sprintf("❌ Ничего не нашлось по %q — ни на Spotify, ни на YouTube, ни на SoundCloud.", query))
+		return searchErr
 	}
 
+	gen := setFoundTracks(c.Chat().ID, query, tracks)
+	return renderFoundTracks(c, b, progress, query, gen, tracks, 0)
+}
+
+// renderFoundTracks draws one page of the stored results.
+func renderFoundTracks(c telebot.Context, b *telebot.Bot, msg *telebot.Message, query string, gen int64, tracks []foundTrack, page int) error {
 	menu := &telebot.ReplyMarkup{}
 	var rows []telebot.Row
 
-	for _, r := range results {
-		label := fmt.Sprintf("%s - %s", r.Artists, r.Name)
-		btn := menu.Data(label, "sel|"+r.ID)
-		rows = append(rows, menu.Row(btn))
+	start := page * rowsPerPage
+	end := start + rowsPerPage
+	if end > len(tracks) {
+		end = len(tracks)
 	}
-
-	// Pagination buttons
-	var navBtns []telebot.Btn
-	if offset > 0 {
-		prev := offset - 10
-		if prev < 0 {
-			prev = 0
+	for i := start; i < end; i++ {
+		track := tracks[i]
+		label := fmt.Sprintf("[%s] %s", downloader.PlatformTag(track.Platform), truncateRunes(track.Title, 44))
+		switch track.Kind {
+		case "spotify":
+			if track.Artist != "" {
+				label = fmt.Sprintf("[SP] %s - %s", truncateRunes(track.Artist, 30), truncateRunes(track.Title, 30))
+			}
+			if track.Duration != "" && track.Duration != "0:00" {
+				label += fmt.Sprintf(" (%s)", track.Duration)
+			}
+			rows = append(rows, menu.Row(menu.Data(label, "sel|"+track.ID)))
+		default:
+			if track.DurationSec > 0 {
+				label += fmt.Sprintf(" (%d:%02d)", track.DurationSec/60, track.DurationSec%60)
+			}
+			rows = append(rows, menu.Row(menu.Data(label, fmt.Sprintf("fp|%d|%d", gen, i))))
 		}
-		navBtns = append(navBtns, menu.Data("⬅️ Prev", fmt.Sprintf("page|%d", prev)))
 	}
-	navBtns = append(navBtns, menu.Data("➡️ Next", fmt.Sprintf("page|%d", offset+10)))
-	rows = append(rows, menu.Row(navBtns...))
 
+	var navBtns []telebot.Btn
+	if page > 0 {
+		navBtns = append(navBtns, menu.Data("⬅️", fmt.Sprintf("page|%d|%d", gen, page-1)))
+	}
+	if end < len(tracks) {
+		navBtns = append(navBtns, menu.Data("➡️", fmt.Sprintf("page|%d|%d", gen, page+1)))
+	}
+	if len(navBtns) > 0 {
+		rows = append(rows, menu.Row(navBtns...))
+	}
 	menu.Inline(rows...)
 
-	msgText := fmt.Sprintf("🔎 Results for: %s (Page %d)", query, (offset/10)+1)
+	msgText := fmt.Sprintf("🔎 Результаты: %q (%d, стр. %d/%d)", query, len(tracks), page+1, (len(tracks)+rowsPerPage-1)/rowsPerPage)
 
-	// If it's a callback, edit the existing message
+	// Callbacks (pagination) edit the message they sit on; fresh searches edit
+	// the progress message sent earlier.
 	if c.Callback() != nil {
 		return c.Edit(msgText, menu)
 	}
-	return c.Send(msgText, menu)
+	_, _ = b.Edit(msg, msgText, menu)
+	return nil
 }
 
-func handlePageCallback(c telebot.Context, b *telebot.Bot, sc *spotify.SpotifyClient, offsetStr string) error {
-	offset, err := strconv.Atoi(offsetStr)
-	if err != nil || offset < 0 {
-		offset = 0
+func handlePageCallback(c telebot.Context, b *telebot.Bot, rest string) error {
+	restParts := strings.SplitN(rest, "|", 2)
+	if len(restParts) != 2 {
+		return c.Respond(&telebot.CallbackResponse{Text: "Некорректные данные кнопки."})
 	}
-	query, ok := getUserQuery(c.Chat().ID)
+	gen, genErr := strconv.ParseInt(restParts[0], 10, 64)
+	page, pageErr := strconv.Atoi(restParts[1])
+	if genErr != nil || pageErr != nil || page < 0 {
+		return c.Respond(&telebot.CallbackResponse{Text: "Некорректные данные кнопки."})
+	}
+	_ = c.Respond(&telebot.CallbackResponse{Text: "Страница…"})
+
+	tracks, query, currentGen, ok := getFoundTracks(c.Chat().ID)
 	if !ok {
-		return c.Respond(&telebot.CallbackResponse{Text: "Session expired, please search again."})
+		return c.Respond(&telebot.CallbackResponse{Text: "Результаты устарели — поищи заново."})
 	}
-	return showSearchResults(c, b, sc, query, offset)
+	if gen != currentGen {
+		return c.Respond(&telebot.CallbackResponse{Text: "ℹ️ Это список прошлого поиска — листай свежий список выше."})
+	}
+	return renderFoundTracks(c, b, c.Message(), query, gen, tracks, page)
 }
 
 func handleSelectCallback(c telebot.Context, b *telebot.Bot, sc *spotify.SpotifyClient, trackID string) error {
@@ -222,14 +637,13 @@ func handleSelectCallback(c telebot.Context, b *telebot.Bot, sc *spotify.Spotify
 	menu := &telebot.ReplyMarkup{}
 	btnDl := menu.Data("⬇️ Download", "dl|"+trackID)
 	btnPre := menu.Data("▶️ Preview", "pre|"+trackID)
-	btnYt := menu.Data("🎧 YouTube", "yts|"+trackID)
+	btnYt := menu.Data("🔎 Найти версии", "yts|"+trackID)
 
 	menu.Inline(menu.Row(btnDl, btnPre), menu.Row(btnYt))
 
-	if err := c.Edit("Select an action:", menu); err != nil {
-		log.Printf("Error editing message: %v", err)
-		return err
-	}
+	// Send a separate message: the universal results list above must stay
+	// intact for other picks.
+	_, _ = b.Send(c.Chat(), "Select an action:", menu)
 	return nil
 }
 
@@ -315,30 +729,12 @@ func downloadAndSend(c telebot.Context, b *telebot.Bot, spotifyClient *spotify.S
 	infoText := fmt.Sprintf("🎵 Found: %s - %s\n⏳ Searching for a download source...", artist, title)
 	_, _ = b.Edit(statusMsg, infoText)
 
-	// A download slot may be busy with another request: show a real queue
-	// state instead of letting the stale status message hang.
-	select {
-	case dlSem <- struct{}{}:
-	default:
-		_, _ = b.Edit(statusMsg, fmt.Sprintf("🎵 Found: %s - %s\n⏳ Все конвейеры скачивания заняты — жду очереди...", artist, title))
-		dlSem <- struct{}{}
-	}
-	defer func() { <-dlSem }()
-
 	tmpDir, err := newTempDir()
 	if err != nil {
 		_, _ = b.Edit(statusMsg, fmt.Sprintf("❌ Error creating temp directory: %v", err))
 		return err
 	}
 	defer os.RemoveAll(tmpDir)
-
-	baseName := sanitizeFilename(fmt.Sprintf("%s - %s", artist, title))
-	if baseName == "" {
-		baseName = sanitizeFilename(title)
-	}
-	if baseName == "" {
-		baseName = fmt.Sprintf("track-%s", trackID)
-	}
 
 	req := trackRequest{
 		Artist:      artist,
@@ -347,18 +743,51 @@ func downloadAndSend(c telebot.Context, b *telebot.Bot, spotifyClient *spotify.S
 		DurationSec: durationSec,
 	}
 
-	// 2. Download from the first working source: Soulseek (lossless) and
-	// finally YouTube (MP3 320).
-	_, _ = b.Edit(statusMsg, "⬇️ Searching for a download source...")
-	audioPath, err := downloadFromChain(req, filepath.Join(tmpDir, baseName), func(text string) {
-		_, _ = b.Edit(statusMsg, text)
-	})
+	// 2. Download phase: holds a pipeline slot. The slot is released before
+	// the upload below — uploads take minutes on a tethered uplink and must
+	// not starve other downloads.
+	audioPath, coverPath, err := downloadTrackPhase(c, b, statusMsg, req, tmpDir, artist, title, coverURL)
 	if err != nil {
 		return offerYouTubePicker(c, b, statusMsg, artist, title, durationSec, err)
 	}
-	// 3. Embed the Spotify artist, title and cover art into the file before
-	// uploading, so the message and the saved file both carry correct tags.
-	coverPath := ""
+	// 3. Upload — outside the semaphore.
+	baseName := sanitizeFilename(fmt.Sprintf("%s - %s", artist, title))
+	if baseName == "" {
+		baseName = sanitizeFilename(title)
+	}
+	if baseName == "" {
+		baseName = fmt.Sprintf("track-%s", trackID)
+	}
+	if err := uploadAudio(c, b, statusMsg, audioPath, baseName+strings.ToLower(filepath.Ext(audioPath)), artist, title, coverPath); err != nil {
+		return err
+	}
+	return b.Delete(statusMsg)
+}
+
+// downloadTrackPhase runs the source chain and tags the result while holding
+// a pipeline slot.
+func downloadTrackPhase(c telebot.Context, b *telebot.Bot, statusMsg *telebot.Message, req trackRequest, tmpDir, artist, title, coverURL string) (audioPath, coverPath string, err error) {
+	release := acquireDownloadSlot(b, statusMsg, fmt.Sprintf("🎵 Found: %s - %s", artist, title))
+	defer release()
+
+	baseName := sanitizeFilename(fmt.Sprintf("%s - %s", artist, title))
+	if baseName == "" {
+		baseName = sanitizeFilename(title)
+	}
+	if baseName == "" {
+		baseName = fmt.Sprintf("track-%s", req.SpotifyID)
+	}
+
+	// Sources, in order: Soulseek (lossless), then YouTube (MP3 320).
+	_, _ = b.Edit(statusMsg, "⬇️ Searching for a download source...")
+	audioPath, err = downloadFromChain(req, filepath.Join(tmpDir, baseName), func(text string) {
+		_, _ = b.Edit(statusMsg, text)
+	})
+	if err != nil {
+		return "", "", err
+	}
+	// Embed the artist, title and cover art so the message and the saved file
+	// both carry correct tags.
 	if coverURL != "" {
 		coverName := filepath.Join(tmpDir, "cover.jpg")
 		if err := downloadFile(coverURL, coverName); err == nil {
@@ -368,7 +797,7 @@ func downloadAndSend(c telebot.Context, b *telebot.Bot, spotifyClient *spotify.S
 		}
 	}
 	audioPath = embedAudioMetadata(audioPath, artist, title, coverPath)
-	return uploadAudio(c, b, statusMsg, audioPath, baseName+strings.ToLower(filepath.Ext(audioPath)), artist, title, coverPath)
+	return audioPath, coverPath, nil
 }
 
 // newTempDir keeps temp files off tmpfs: on Armbian /tmp is RAM-backed, and a
@@ -459,7 +888,7 @@ func uploadAudio(c telebot.Context, b *telebot.Bot, statusMsg *telebot.Message, 
 		return err
 	}
 
-	return b.Delete(statusMsg)
+	return nil
 }
 
 // ---- Links from other streaming services ----
@@ -468,6 +897,21 @@ var anyURLPattern = regexp.MustCompile(`https?://\S+`)
 
 func firstURL(msg string) string {
 	return strings.TrimSpace(anyURLPattern.FindString(msg))
+}
+
+// isAlbumLink reports whether the link points at an album or playlist on a
+// supported catalog (Spotify, Apple Music, Deezer).
+func isAlbumLink(link string) bool {
+	if entityType, _, err := downloader.SpotifyEntityID(link); err == nil {
+		return entityType == "album" || entityType == "playlist"
+	}
+	if _, ok := downloader.ParseAppleAlbumID(link); ok {
+		return true
+	}
+	if _, ok := downloader.ParseDeezerAlbumID(link); ok {
+		return true
+	}
+	return false
 }
 
 func isYouTubeURL(raw string) bool {
@@ -525,12 +969,9 @@ func handleYouTubeLink(c telebot.Context, b *telebot.Bot, link string) error {
 	if err != nil {
 		return err
 	}
-
-	// Probe the page title for the output file name; errors are not fatal —
-	// the tags are re-read from the file after the download.
-	probeTitle, uploader, _, _ := downloader.NewYouTubeDownloaderFromEnv().ProbeTitle(link)
-	return downloadYouTubeVideo(c, b, statusMsg, link, "", "",
-		uploader, probeTitle)
+	// Tags are read from the downloaded file itself; a separate title probe
+	// would cost a full second yt-dlp extraction.
+	return downloadYouTubeVideo(c, b, statusMsg, link, "", "", "", "")
 }
 
 // downloadYouTubeVideo fetches the exact YouTube media and uploads it. The
@@ -538,40 +979,38 @@ func handleYouTubeLink(c telebot.Context, b *telebot.Bot, link string) error {
 // candidates, empty for direct links); the fallbacks apply when neither the
 // arguments nor the file's own tags provide values.
 func downloadYouTubeVideo(c telebot.Context, b *telebot.Bot, statusMsg *telebot.Message, link, artist, title, fallbackArtist, fallbackTitle string) error {
-	yt := downloader.NewYouTubeDownloaderFromEnv()
-
-	baseName := sanitizeFilename(joinNonEmpty(" - ", artist, title))
-	if baseName == "" {
-		baseName = sanitizeFilename(joinNonEmpty(" - ", fallbackArtist, fallbackTitle))
-	}
-	if baseName == "" {
-		baseName = "youtube"
-	}
-
-	// Download slots are shared with the other link handlers; if both are
-	// busy, wait in the queue with a visible status.
-	select {
-	case dlSem <- struct{}{}:
-	default:
-		_, _ = b.Edit(statusMsg, "⏳ Все конвейеры скачивания заняты — жду очереди...", &telebot.ReplyMarkup{})
-		dlSem <- struct{}{}
-	}
-	defer func() { <-dlSem }()
-
-	tmpDir, err := newTempDir()
-	if err != nil {
-		_, _ = b.Edit(statusMsg, fmt.Sprintf("❌ Error creating temp directory: %v", err))
-		return err
-	}
-	defer os.RemoveAll(tmpDir)
-
-	mp3Path, thumbPath, err := yt.DownloadURL(link, filepath.Join(tmpDir, baseName))
+	mp3Path, thumbPath, fileArtist, fileTitle, fileName, tmpDir, err := downloadYouTubePhase(b, statusMsg, link, artist, title, fallbackArtist, fallbackTitle)
 	if err != nil {
 		_, _ = b.Edit(statusMsg, "❌ Download failed: "+err.Error())
 		return err
 	}
+	defer os.RemoveAll(tmpDir)
+	if err := uploadAudio(c, b, statusMsg, mp3Path, fileName, fileArtist, fileTitle, thumbPath); err != nil {
+		return err
+	}
+	return b.Delete(statusMsg)
+}
 
-	fileArtist, fileTitle := probeAudioTags(mp3Path)
+// downloadYouTubePhase holds the pipeline slot for the extraction and tagging.
+func downloadYouTubePhase(b *telebot.Bot, statusMsg *telebot.Message, link, artist, title, fallbackArtist, fallbackTitle string) (mp3Path, thumbPath, fileArtist, fileTitle, fileName, tmpDir string, err error) {
+	yt := downloader.NewYouTubeDownloaderFromEnv()
+
+	release := acquireDownloadSlot(b, statusMsg, "⬇️ Downloading from YouTube...")
+	defer release()
+
+	tmpDir, err = newTempDir()
+	if err != nil {
+		return "", "", "", "", "", "", err
+	}
+	// NOTE: no RemoveAll here — the caller uploads the returned file and
+	// cleans the directory up afterwards.
+
+	mp3Path, thumbPath, err = yt.DownloadURL(link, filepath.Join(tmpDir, "yt-audio"))
+	if err != nil {
+		return "", "", "", "", "", "", err
+	}
+
+	fileArtist, fileTitle = probeAudioTags(mp3Path)
 	if title != "" {
 		fileTitle = title
 	}
@@ -592,15 +1031,21 @@ func downloadYouTubeVideo(c telebot.Context, b *telebot.Bot, statusMsg *telebot.
 	}
 
 	mp3Path = embedAudioMetadata(mp3Path, fileArtist, fileTitle, thumbPath)
-	return uploadAudio(c, b, statusMsg, mp3Path, baseName+".mp3", fileArtist, fileTitle, thumbPath)
+	fileName = sanitizeFilename(joinNonEmpty(" - ", fileArtist, fileTitle)) + ".mp3"
+	if fileName == ".mp3" {
+		fileName = "youtube.mp3"
+	}
+	return mp3Path, thumbPath, fileArtist, fileTitle, fileName, tmpDir, nil
 }
 
 // ---- Interactive YouTube picker ----
 
 type ytPickerState struct {
+	Gen         int64
 	Artist      string
 	Title       string
 	DurationSec int
+	Query       string // raw search text for query-based picks (/yt, empty Spotify search)
 	Candidates  []downloader.YTCandidate
 	CreatedAt   time.Time
 }
@@ -612,28 +1057,33 @@ var (
 	ytPickersMu sync.Mutex
 )
 
-func setYTPicker(chatID int64, state *ytPickerState) {
+func setYTPicker(chatID int64, state *ytPickerState) int64 {
 	ytPickersMu.Lock()
 	defer ytPickersMu.Unlock()
+	foundGen++
+	state.Gen = foundGen
 	for id, s := range ytPickers {
 		if time.Since(s.CreatedAt) > ytPickerTTL {
 			delete(ytPickers, id)
 		}
 	}
 	ytPickers[chatID] = state
+	return state.Gen
 }
 
-func getYTPicker(chatID int64) (*ytPickerState, bool) {
+// getYTPicker returns the stored picker only when the generation matches —
+// stale lists must not download whatever now sits at that index.
+func getYTPicker(chatID int64, gen int64) (*ytPickerState, bool) {
 	ytPickersMu.Lock()
 	defer ytPickersMu.Unlock()
 	state, ok := ytPickers[chatID]
-	if !ok || time.Since(state.CreatedAt) > ytPickerTTL {
+	if !ok || time.Since(state.CreatedAt) > ytPickerTTL || state.Gen != gen {
 		return nil, false
 	}
 	return state, true
 }
 
-func ytPickerButtons(menu *telebot.ReplyMarkup, candidates []downloader.YTCandidate) []telebot.Row {
+func ytPickerButtons(menu *telebot.ReplyMarkup, gen int64, candidates []downloader.YTCandidate) []telebot.Row {
 	var rows []telebot.Row
 	limit := len(candidates)
 	if limit > 6 {
@@ -641,11 +1091,12 @@ func ytPickerButtons(menu *telebot.ReplyMarkup, candidates []downloader.YTCandid
 	}
 	for i := 0; i < limit; i++ {
 		cand := candidates[i]
-		label := truncateRunes(cand.Title, 48)
+		label := truncateRunes(cand.Title, 44)
 		if cand.DurationSec > 0 {
 			label = fmt.Sprintf("%s (%d:%02d)", label, cand.DurationSec/60, cand.DurationSec%60)
 		}
-		rows = append(rows, menu.Row(menu.Data(label, fmt.Sprintf("ytp|%d", i))))
+		label = fmt.Sprintf("[%s] %s", downloader.PlatformTag(cand.Platform), label)
+		rows = append(rows, menu.Row(menu.Data(label, fmt.Sprintf("ytp|%d|%d", gen, i))))
 	}
 	return rows
 }
@@ -682,15 +1133,18 @@ func handleYouTubeSearchCallback(c telebot.Context, b *telebot.Bot, sc *spotify.
 	if title == "" {
 		title = "Unknown track"
 	}
-	return showYTPicker(c, b, artist, title, durationSec)
+	return showYTPicker(c, b, artist, title, durationSec, "")
 }
 
-// showYTPicker searches YouTube and replaces the message with candidate
-// buttons.
-func showYTPicker(c telebot.Context, b *telebot.Bot, artist, title string, durationSec int) error {
-	cands, err := downloader.NewYouTubeDownloaderFromEnv().SearchCandidates(joinNonEmpty(" ", artist, title), 8)
+// showYTPicker searches YouTube and SoundCloud and replaces the message with
+// candidate buttons. artist/title may be empty for raw-query searches (/yt).
+func showYTPicker(c telebot.Context, b *telebot.Bot, artist, title string, durationSec int, query string) error {
+	if query == "" {
+		query = joinNonEmpty(" ", artist, title)
+	}
+	cands, err := downloader.NewYouTubeDownloaderFromEnv().SearchAllPlatforms(query, 8)
 	if err != nil || len(cands) == 0 {
-		text := fmt.Sprintf("🎧 YouTube ничего не нашёл для %s - %s", artist, title)
+		text := fmt.Sprintf("🔎 Ничего не нашлось для %q", query)
 		if err != nil {
 			text += ": " + err.Error()
 		}
@@ -699,35 +1153,87 @@ func showYTPicker(c telebot.Context, b *telebot.Bot, artist, title string, durat
 	}
 
 	menu := &telebot.ReplyMarkup{}
-	menu.Inline(ytPickerButtons(menu, cands)...)
-	setYTPicker(c.Chat().ID, &ytPickerState{
-		Artist: artist, Title: title, DurationSec: durationSec, Candidates: cands, CreatedAt: time.Now(),
+	gen := setYTPicker(c.Chat().ID, &ytPickerState{
+		Artist: artist, Title: title, DurationSec: durationSec, Query: query, Candidates: cands, CreatedAt: time.Now(),
 	})
+	menu.Inline(ytPickerButtons(menu, gen, cands)...)
 
-	_, _ = b.Edit(c.Message(), fmt.Sprintf("🎧 Варианты YouTube для %s - %s:", artist, title), menu)
+	_, _ = b.Edit(c.Message(), fmt.Sprintf("🔎 Варианты для %q (YouTube / SoundCloud):", query), menu)
 	return nil
 }
 
 // handleYouTubePickCallback downloads the exact candidate the user picked.
-func handleYouTubePickCallback(c telebot.Context, b *telebot.Bot, indexStr string) error {
-	state, ok := getYTPicker(c.Chat().ID)
+func handleYouTubePickCallback(c telebot.Context, b *telebot.Bot, rest string) error {
+	restParts := strings.SplitN(rest, "|", 2)
+	if len(restParts) != 2 {
+		return c.Respond(&telebot.CallbackResponse{Text: "Некорректные данные кнопки."})
+	}
+	gen, genErr := strconv.ParseInt(restParts[0], 10, 64)
+	idxNum, idxErr := strconv.Atoi(restParts[1])
+	if genErr != nil || idxErr != nil {
+		return c.Respond(&telebot.CallbackResponse{Text: "Некорректные данные кнопки."})
+	}
+	state, ok := getYTPicker(c.Chat().ID, gen)
 	if !ok {
 		return c.Respond(&telebot.CallbackResponse{Text: "Выбор устарел — запусти поиск YouTube заново."})
 	}
-	idx, err := strconv.Atoi(indexStr)
-	if err != nil || idx < 0 || idx >= len(state.Candidates) {
+	if idxNum < 0 || idxNum >= len(state.Candidates) {
 		return c.Respond(&telebot.CallbackResponse{Text: "Неверный вариант."})
 	}
 	_ = c.Respond(&telebot.CallbackResponse{Text: "Downloading..."})
 
-	cand := state.Candidates[idx]
+	cand := state.Candidates[idxNum]
 	statusMsg := c.Message()
 	_, _ = b.Edit(statusMsg,
 		fmt.Sprintf("⬇️ Downloading from YouTube: %s...", truncateRunes(cand.Title, 60)),
 		&telebot.ReplyMarkup{})
 
-	link := "https://www.youtube.com/watch?v=" + cand.ID
+	link := cand.URL
+	if !strings.HasPrefix(link, "http://") && !strings.HasPrefix(link, "https://") {
+		link = "https://www.youtube.com/watch?v=" + cand.ID
+	}
 	return downloadYouTubeVideo(c, b, statusMsg, link, state.Artist, state.Title, state.Artist, cand.Title)
+}
+
+// handleFoundPickCallback downloads a direct ([YT]/[SC]) row picked from a
+// universal search. Spotify rows never land here — they go through sel|.
+func handleFoundPickCallback(c telebot.Context, b *telebot.Bot, rest string) error {
+	restParts := strings.SplitN(rest, "|", 2)
+	if len(restParts) != 2 {
+		return c.Respond(&telebot.CallbackResponse{Text: "Некорректные данные кнопки."})
+	}
+	gen, genErr := strconv.ParseInt(restParts[0], 10, 64)
+	idx, idxErr := strconv.Atoi(restParts[1])
+	if genErr != nil || idxErr != nil {
+		return c.Respond(&telebot.CallbackResponse{Text: "Некорректные данные кнопки."})
+	}
+
+	tracks, _, currentGen, ok := getFoundTracks(c.Chat().ID)
+	if !ok {
+		return c.Respond(&telebot.CallbackResponse{Text: "Результаты устарели — поищи заново."})
+	}
+	if gen != currentGen {
+		return c.Respond(&telebot.CallbackResponse{Text: "ℹ️ Это список прошлого поиска — тапни строку в свежем списке выше."})
+	}
+	if idx < 0 || idx >= len(tracks) {
+		return c.Respond(&telebot.CallbackResponse{Text: "Неверный вариант."})
+	}
+	track := tracks[idx]
+	if track.Kind != "direct" {
+		return c.Respond(&telebot.CallbackResponse{Text: "Эта строка открывается своим меню."})
+	}
+	_ = c.Respond(&telebot.CallbackResponse{Text: "Downloading..."})
+
+	statusMsg, err := b.Send(c.Chat(), fmt.Sprintf("⬇️ Downloading from %s: %s...",
+		track.Platform, truncateRunes(track.Title, 60)))
+	if err != nil {
+		return err
+	}
+	link := track.URL
+	if !strings.HasPrefix(link, "http://") && !strings.HasPrefix(link, "https://") {
+		link = "https://www.youtube.com/watch?v=" + track.ID
+	}
+	return downloadYouTubeVideo(c, b, statusMsg, link, "", "", "", track.Title)
 }
 
 // offerYouTubePicker turns a total download failure into a choice: the
@@ -735,19 +1241,41 @@ func handleYouTubePickCallback(c telebot.Context, b *telebot.Bot, indexStr strin
 func offerYouTubePicker(c telebot.Context, b *telebot.Bot, statusMsg *telebot.Message, artist, title string, durationSec int, chainErr error) error {
 	text := "❌ Download failed: " + chainErr.Error()
 
-	cands, err := downloader.NewYouTubeDownloaderFromEnv().SearchCandidates(joinNonEmpty(" ", artist, title), 6)
+	query := joinNonEmpty(" ", artist, title)
+	if query == "" {
+		query = title
+	}
+	cands, err := downloader.NewYouTubeDownloaderFromEnv().SearchAllPlatforms(query, 6)
 	if err != nil || len(cands) == 0 {
 		_, _ = b.Edit(statusMsg, text)
 		return chainErr
 	}
 
 	menu := &telebot.ReplyMarkup{}
-	menu.Inline(ytPickerButtons(menu, cands)...)
-	setYTPicker(c.Chat().ID, &ytPickerState{
-		Artist: artist, Title: title, DurationSec: durationSec, Candidates: cands, CreatedAt: time.Now(),
+	gen := setYTPicker(c.Chat().ID, &ytPickerState{
+		Artist: artist, Title: title, DurationSec: durationSec, Query: query, Candidates: cands, CreatedAt: time.Now(),
 	})
+	menu.Inline(ytPickerButtons(menu, gen, cands)...)
 	_, _ = b.Edit(statusMsg, text+"\n🎧 Или выбери вариант на YouTube:", menu)
 	return chainErr
+}
+
+// offerQuerySearch gives the user platform search buttons when Spotify has
+// no results — the track may still exist on YouTube or SoundCloud.
+func offerQuerySearch(c telebot.Context, b *telebot.Bot, query string) error {
+	cands, err := downloader.NewYouTubeDownloaderFromEnv().SearchAllPlatforms(query, 6)
+	if err != nil || len(cands) == 0 {
+		text := fmt.Sprintf("No results found. 🔎 На YouTube/SoundCloud тоже ничего нет по %q.", query)
+		return c.Send(text)
+	}
+
+	menu := &telebot.ReplyMarkup{}
+	gen := setYTPicker(c.Chat().ID, &ytPickerState{
+		Query: query, Candidates: cands, CreatedAt: time.Now(),
+	})
+	menu.Inline(ytPickerButtons(menu, gen, cands)...)
+	_ = c.Send(fmt.Sprintf("🔎 Spotify не знает %q — вот что есть на YouTube/SoundCloud:", query), menu)
+	return nil
 }
 
 // joinNonEmpty concatenates the non-empty parts with sep.
@@ -763,7 +1291,9 @@ func joinNonEmpty(sep string, parts ...string) string {
 
 // probeAudioTags reads artist/title from the file's embedded tags.
 func probeAudioTags(path string) (artist, title string) {
-	out, err := exec.Command(ffprobeBin(), "-v", "error",
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, ffprobeBin(), "-v", "error",
 		"-show_entries", "format_tags=artist,title,album_artist", "-of", "json", path).Output()
 	if err != nil {
 		return "", ""
@@ -956,9 +1486,12 @@ func isEntityTooLarge(err error) bool {
 }
 
 func convertToMP3(inputPath, outputPath string) error {
-	cmd := exec.Command(ffmpegBin(), "-y", "-hide_banner", "-loglevel", "error",
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, ffmpegBin(), "-y", "-hide_banner", "-loglevel", "error",
 		"-i", inputPath, "-vn", "-map", "0:a:0", "-c:a", "libmp3lame", "-b:a", "320k", outputPath)
 	if output, err := cmd.CombinedOutput(); err != nil {
+		os.Remove(outputPath) // never leave a partial MP3 behind
 		return fmt.Errorf("ffmpeg: %w: %s", err, strings.TrimSpace(string(output)))
 	}
 	stat, err := os.Stat(outputPath)
@@ -1059,12 +1592,48 @@ func ffprobeBin() string {
 	return "ffprobe"
 }
 
+// probeCache deduplicates ffprobe runs: the duration validator and the
+// upload both probe the same file seconds apart.
+var (
+	probeCache   = make(map[string]probeCacheEntry)
+	probeCacheMu sync.Mutex
+)
+
+type probeCacheEntry struct {
+	seconds int
+	expires time.Time
+}
+
+const probeCacheCap = 256
+
 func probeAudioDurationSec(path string) (int, error) {
-	out, err := exec.Command(ffprobeBin(), "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path).Output()
+	probeCacheMu.Lock()
+	if entry, ok := probeCache[path]; ok && time.Now().Before(entry.expires) {
+		probeCacheMu.Unlock()
+		return entry.seconds, nil
+	}
+	if len(probeCache) >= probeCacheCap {
+		for key := range probeCache {
+			delete(probeCache, key)
+			break
+		}
+	}
+	probeCacheMu.Unlock()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, ffprobeBin(), "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path).Output()
 	if err != nil {
 		return 0, err
 	}
-	return parseFFprobeDuration(string(out))
+	seconds, err := parseFFprobeDuration(string(out))
+	if err != nil {
+		return 0, err
+	}
+	probeCacheMu.Lock()
+	probeCache[path] = probeCacheEntry{seconds: seconds, expires: time.Now().Add(time.Hour)}
+	probeCacheMu.Unlock()
+	return seconds, nil
 }
 
 func parseFFprobeDuration(output string) (int, error) {

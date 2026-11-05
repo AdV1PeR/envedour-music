@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"regexp"
 	"sort"
 	"strconv"
@@ -49,7 +50,35 @@ func NewSpotifyClient() *SpotifyClient {
 	}
 }
 
+func envDefault(name, fallback string) string {
+	if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+		return v
+	}
+	return fallback
+}
+
+func envDefaultInt(name string, fallback int) int {
+	if v := strings.TrimSpace(os.Getenv(name)); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n != 0 {
+			return n
+		}
+	}
+	return fallback
+}
+
 func (c *SpotifyClient) getTOTPSecret() (int, []byte) {
+	// Spotify rotates these reverse-engineered constants; an operator can
+	// override them without a rebuild via SPOTIFY_TOTP_VERSION (int) and
+	// SPOTIFY_TOTP_SECRET (hex-encoded bytes).
+	if v := strings.TrimSpace(os.Getenv("SPOTIFY_TOTP_VERSION")); v != "" {
+		if version, verErr := strconv.Atoi(v); verErr == nil {
+			if hexSecret := strings.TrimSpace(os.Getenv("SPOTIFY_TOTP_SECRET")); hexSecret != "" {
+				if decoded, decErr := hex.DecodeString(hexSecret); decErr == nil && len(decoded) > 0 {
+					return version, decoded
+				}
+			}
+		}
+	}
 	secrets := map[int][]byte{
 		59: {123, 105, 79, 70, 110, 59, 52, 125, 60, 49, 80, 70, 89, 75, 80, 86, 63, 53, 123, 37, 117, 49, 52, 93, 77, 62, 47, 86, 48, 104, 68, 72},
 		60: {79, 109, 69, 123, 90, 65, 46, 74, 94, 34, 58, 48, 70, 71, 92, 85, 122, 63, 91, 64, 87, 87},
@@ -584,12 +613,22 @@ func spotifyEntityIDToGID(entityID string) (string, error) {
 	return hexValue, nil
 }
 
-const (
-	spotifyMetadataTOTPSecret  = "GM3TMMJTGYZTQNZVGM4DINJZHA4TGOBYGMZTCMRTGEYDSMJRHE4TEOBUG4YTCMRUGQ4DQOJUGQYTAMRRGA2TCMJSHE3TCMBY"
-	spotifyMetadataTOTPVersion = 61
+var (
+	spotifyMetadataTOTPSecret  = envDefault("SPOTIFY_METADATA_TOTP_SECRET", "GM3TMMJTGYZTQNZVGM4DINJZHA4TGOBYGMZTCMRTGEYDSMJRHE4TEOBUG4YTCMRUGQ4DQOJUGQYTAMRRGA2TCMJSHE3TCMBY")
+	spotifyMetadataTOTPVersion = envDefaultInt("SPOTIFY_METADATA_TOTP_VERSION", 61)
 )
 
 func (c *SpotifyClient) metadataAccessToken() (string, error) {
+	// The metadata endpoint accepts the same web token the queries use; reuse
+	// it instead of minting a fresh one for every track.
+	c.mu.Lock()
+	token := c.accessToken
+	expires := c.tokenExpiresAt
+	c.mu.Unlock()
+	if token != "" && time.Now().Before(expires) {
+		return token, nil
+	}
+
 	key, err := otp.NewKeyFromURL(fmt.Sprintf("otpauth://totp/secret?secret=%s", spotifyMetadataTOTPSecret))
 	if err != nil {
 		return "", err
@@ -626,11 +665,11 @@ func (c *SpotifyClient) metadataAccessToken() (string, error) {
 	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
 		return "", err
 	}
-	token := getString(data, "accessToken")
-	if token == "" {
+	fresh := getString(data, "accessToken")
+	if fresh == "" {
 		return "", fmt.Errorf("%w: metadata access token missing", SpotifyError)
 	}
-	return token, nil
+	return fresh, nil
 }
 
 func (c *SpotifyClient) GetISRC(trackID string) (string, error) {

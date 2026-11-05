@@ -1,11 +1,13 @@
 package main
 
 import (
+	"context"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 func ffmpegBin() string {
@@ -56,7 +58,9 @@ func embedAudioMetadata(inputPath, artist, title, coverPath string) string {
 	ext := filepath.Ext(inputPath)
 	outputPath := strings.TrimSuffix(inputPath, ext) + ".tagged" + strings.ToLower(ext)
 
-	cmd := exec.Command(ffmpegBin(), buildTagArgs(inputPath, coverPath, outputPath, artist, title)...)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, ffmpegBin(), buildTagArgs(inputPath, coverPath, outputPath, artist, title)...)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		log.Printf("Metadata embedding failed: %v: %s", err, strings.TrimSpace(string(output)))
 		os.Remove(outputPath)
@@ -69,6 +73,8 @@ func embedAudioMetadata(inputPath, artist, title, coverPath string) string {
 		return inputPath
 	}
 	if err := os.Rename(outputPath, inputPath); err != nil {
+		// Keep only the tagged copy: the untagged original would linger.
+		os.Remove(inputPath)
 		return outputPath
 	}
 	return inputPath
@@ -90,7 +96,9 @@ func buildThumbnailArgs(inputPath, outputPath string) []string {
 // returns an empty string when the thumbnail cannot be produced.
 func makeCoverThumbnail(coverPath, tmpDir string) string {
 	thumbPath := filepath.Join(tmpDir, "cover_thumb.jpg")
-	cmd := exec.Command(ffmpegBin(), buildThumbnailArgs(coverPath, thumbPath)...)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, ffmpegBin(), buildThumbnailArgs(coverPath, thumbPath)...)
 	if output, err := cmd.CombinedOutput(); err != nil {
 		log.Printf("Thumbnail generation failed: %v: %s", err, strings.TrimSpace(string(output)))
 		return ""

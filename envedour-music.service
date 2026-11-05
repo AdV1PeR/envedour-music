@@ -1,23 +1,24 @@
 [Unit]
 Description=Envedour Music
 After=network.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
+Group=envedour-music
 # Service configuration
 Type=simple
 WorkingDirectory=/home/adviper/services/envedour-music
 ExecStart=/home/adviper/services/envedour-music/envedour-music
 EnvironmentFile=/home/adviper/services/envedour-music/.env
-User=adviper
+User=envedour-music
 
 # Restart policy
 Restart=on-failure
 RestartSec=5
-StartLimitIntervalSec=300
-StartLimitBurst=5
 Slice=envedour.slice
-MemoryHigh=200M
-MemoryMax=256M
+MemoryHigh=1G
+MemoryMax=1500M
 MemorySwapMax=0
 Environment=ENVEDOUR_TMPDIR=/var/tmp/envedour-music
 # PyInstaller bundles (yt-dlp) honor TMPDIR for their self-extraction; this is
@@ -31,7 +32,7 @@ ProtectSystem=strict
 # read-only, not "yes": the binary, yt-dlp and the slskd downloads all live
 # under /home, and "yes" hides /home from the service entirely (203/EXEC).
 ProtectHome=read-only
-ReadWritePaths=/home/adviper/services/envedour-music /var/tmp/envedour-music /home/adviper/slskd-downloads
+ReadWritePaths=/home/adviper/services/envedour-music /var/tmp/envedour-music /srv/slskd/downloads
 PrivateTmp=no
 # yt-dlp is a PyInstaller bundle: it unpacks itself into /tmp on every start.
 # With ProtectSystem=strict and PrivateTmp=no the real /tmp is read-only, so

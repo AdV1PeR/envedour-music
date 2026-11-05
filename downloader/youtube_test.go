@@ -89,3 +89,35 @@ func TestRankYouTubeCandidatesKeepsJunkWordsInRequestedTitle(t *testing.T) {
 		t.Fatalf("requested-phrase words must not be treated as junk: %+v", ranked)
 	}
 }
+
+func TestParseFlatSearchLineMultiPlatform(t *testing.T) {
+	// Title contains a pipe — it must survive the split (title is last).
+	line := "abc123|140|NA|https://soundcloud.com/x/track|Artist - Track | Free DL"
+	cand, ok := parseFlatSearchLine(line, "soundcloud")
+	if !ok {
+		t.Fatal("line must parse")
+	}
+	if cand.Platform != "soundcloud" || cand.DurationSec != 140 {
+		t.Fatalf("wrong candidate: %+v", cand)
+	}
+	if cand.Title != "Artist - Track | Free DL" {
+		t.Fatalf("title with pipe mangled: %q", cand.Title)
+	}
+	if cand.URL != "https://soundcloud.com/x/track" {
+		t.Fatalf("url lost: %q", cand.URL)
+	}
+
+	// Premieres are skipped outright.
+	if _, ok := parseFlatSearchLine("id9|140|is_upcoming|https://youtu.be/id9|Premiere", "youtube"); ok {
+		t.Fatal("premiere must be skipped")
+	}
+}
+
+func TestPlatformTag(t *testing.T) {
+	if PlatformTag("youtube") != "YT" {
+		t.Fatalf("PlatformTag(youtube) = %q", PlatformTag("youtube"))
+	}
+	if PlatformTag("soundcloud") != "SC" {
+		t.Fatalf("PlatformTag(soundcloud) = %q", PlatformTag("soundcloud"))
+	}
+}

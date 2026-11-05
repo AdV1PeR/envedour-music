@@ -8,8 +8,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -28,7 +31,7 @@ func NewYouTubeDownloaderFromEnv() *YouTubeDownloader {
 	}
 	return &YouTubeDownloader{
 		binPath: bin,
-		timeout: envDuration("YTDLP_TIMEOUT", 3*time.Minute),
+		timeout: envDuration("YTDLP_TIMEOUT", 2*time.Minute),
 	}
 }
 
@@ -37,6 +40,32 @@ func NewYouTubeDownloaderFromEnv() *YouTubeDownloader {
 // narrows the candidates by duration and title, then only the winner is
 // extracted — YouTube solves a JS challenge for every extraction, which costs
 // 30-60 seconds each on small ARM boards.
+// baseExtractArgs is the common yt-dlp invocation for audio extraction,
+// shared by the search and direct-URL paths so they cannot drift apart —
+// the android player client went missing from one of them once and every
+// direct download went through YouTube's JS challenges (minutes of deno).
+func (y *YouTubeDownloader) baseExtractArgs() []string {
+	args := []string{
+		"--no-playlist",
+		"--no-warnings",
+		"--no-cache-dir",
+		"--no-cookies-from-browser",
+		// Borrowed from the envedour-downloader bot: the android player
+		// client usually avoids YouTube's JS challenges entirely (no deno
+		// run needed), and a disabled cache keeps behaviour predictable in
+		// a sandbox.
+		"--extractor-args", "youtube:player_client=android",
+		"-f", "bestaudio/best",
+		"-x", "--audio-format", "mp3", "--audio-quality", "320K",
+		"--embed-metadata",
+		"--socket-timeout", "15", "--retries", "3",
+	}
+	if ffmpeg := strings.TrimSpace(os.Getenv("FFMPEG_BIN")); ffmpeg != "" {
+		args = append(args, "--ffmpeg-location", filepath.Dir(ffmpeg))
+	}
+	return args
+}
+
 func (y *YouTubeDownloader) Download(artist, title string, durationSec int, outputPath string) error {
 	if _, err := os.Stat(y.binPath); err != nil {
 		if _, lookErr := exec.LookPath(y.binPath); lookErr != nil {
@@ -49,7 +78,7 @@ func (y *YouTubeDownloader) Download(artist, title string, durationSec int, outp
 		return fmt.Errorf("empty artist and title")
 	}
 
-	candidates, err := y.SearchCandidates(query, 10)
+	candidates, err := y.SearchAllPlatforms(query, 6)
 	if err != nil {
 		return err
 	}
@@ -61,21 +90,7 @@ func (y *YouTubeDownloader) Download(artist, title string, durationSec int, outp
 	// Borrowed from the envedour-downloader bot: the android player client
 	// usually avoids YouTube's JS challenges entirely (no deno run needed),
 	// and a disabled cache keeps behaviour predictable in a sandbox.
-	args := []string{
-		"--no-playlist",
-		"--no-warnings",
-		"--no-progress",
-		"--no-cache-dir",
-		"--no-cookies-from-browser",
-		"--extractor-args", "youtube:player_client=android",
-		"-f", "bestaudio/best",
-		"-x", "--audio-format", "mp3", "--audio-quality", "320K",
-		"--embed-metadata",
-		"--socket-timeout", "15", "--retries", "3",
-	}
-	if ffmpeg := strings.TrimSpace(os.Getenv("FFMPEG_BIN")); ffmpeg != "" {
-		args = append(args, "--ffmpeg-location", filepath.Dir(ffmpeg))
-	}
+	args := append(y.baseExtractArgs(), "--no-progress")
 
 	// The chain passes outputPath already ending in .mp3; yt-dlp appends the
 	// real extension itself, so the template must not double it.
@@ -85,13 +100,16 @@ func (y *YouTubeDownloader) Download(artist, title string, durationSec int, outp
 	// hanging JS challenge); fall back to the next best candidate.
 	var lastErr error
 	for attempt, cand := range ranked {
-		if attempt >= 3 {
+		if attempt >= 2 {
 			break
 		}
 		log.Printf("youtube: extracting candidate %d/%d: %s", attempt+1, len(ranked), cand.Title)
+		link := cand.URL
+		if link == "" {
+			link = "https://www.youtube.com/watch?v=" + cand.ID
+		}
 		attemptArgs := append(append([]string{}, args...),
-			"-o", template,
-			"https://www.youtube.com/watch?v="+cand.ID)
+			"-o", template, link)
 		if err := y.run(attemptArgs); err != nil {
 			lastErr = err
 			continue
@@ -105,13 +123,15 @@ func (y *YouTubeDownloader) Download(artist, title string, durationSec int, outp
 	return lastErr
 }
 
-// YTCandidate is a YouTube search result before extraction. DurationSec is 0 when the
-// search listing did not include it.
+// YTCandidate is a search result before extraction. DurationSec is 0 when the
+// search listing did not include it. Platform is "youtube" or "soundcloud".
 type YTCandidate struct {
 	ID          string
 	Title       string
 	DurationSec int
 	LiveStatus  string
+	Platform    string
+	URL         string
 }
 
 // liveStatuses that must never be picked for a track download.
@@ -121,16 +141,128 @@ var ytSkipLiveStatuses = map[string]bool{
 	"post_live":   true,
 }
 
-// SearchCandidates lists YouTube search results without extracting them.
-func (y *YouTubeDownloader) SearchCandidates(query string, count int) ([]YTCandidate, error) {
+// searchPlatforms are the sources searchable through yt-dlp flat queries.
+// The prefix must match yt-dlp's search-info-extractor keys (ytsearch,
+// scsearch); ytmsearch was removed upstream.
+var searchPlatforms = []struct {
+	name   string
+	prefix string
+}{
+	{"youtube", "ytsearch"},
+	{"soundcloud", "scsearch"},
+}
+
+func PlatformTag(platform string) string {
+	switch platform {
+	case "youtube":
+		return "YT"
+	case "soundcloud":
+		return "SC"
+	}
+	tag := strings.ToUpper(platform)
+	if len(tag) > 3 {
+		tag = tag[:3]
+	}
+	return tag
+}
+
+// flatSearchCache makes repeated identical queries (chain failure -> picker,
+// user retries) instant instead of re-running yt-dlp.
+var (
+	flatSearchCache   = make(map[string]flatSearchCacheEntry)
+	flatSearchCacheMu sync.Mutex
+)
+
+const flatSearchCacheTTL = 10 * time.Minute
+
+type flatSearchCacheEntry struct {
+	candidates []YTCandidate
+	expires    time.Time
+}
+
+// SearchAllPlatforms runs the flat search on every supported platform
+// concurrently and merges the results. A platform that fails is skipped; an
+// error is returned only when nothing came back at all. Identical queries
+// within the cache TTL are served without invoking yt-dlp.
+func (y *YouTubeDownloader) SearchAllPlatforms(query string, perPlatform int) ([]YTCandidate, error) {
+	cacheKey := fmt.Sprintf("%s|%d", strings.ToLower(strings.TrimSpace(query)), perPlatform)
+	flatSearchCacheMu.Lock()
+	if entry, ok := flatSearchCache[cacheKey]; ok && time.Now().Before(entry.expires) {
+		flatSearchCacheMu.Unlock()
+		return entry.candidates, nil
+	}
+	// Bound the cache: drop expired entries, then evict arbitrarily at 128.
+	for key, entry := range flatSearchCache {
+		if time.Now().After(entry.expires) {
+			delete(flatSearchCache, key)
+		}
+	}
+	if len(flatSearchCache) >= 128 {
+		for key := range flatSearchCache {
+			delete(flatSearchCache, key)
+			break
+		}
+	}
+	flatSearchCacheMu.Unlock()
+
+	candidates, err := y.searchAllPlatformsUncached(query, perPlatform)
+	if err != nil {
+		return nil, err
+	}
+	flatSearchCacheMu.Lock()
+	flatSearchCache[cacheKey] = flatSearchCacheEntry{candidates: candidates, expires: time.Now().Add(flatSearchCacheTTL)}
+	flatSearchCacheMu.Unlock()
+	return candidates, nil
+}
+
+func (y *YouTubeDownloader) searchAllPlatformsUncached(query string, perPlatform int) ([]YTCandidate, error) {
+	type result struct {
+		candidates []YTCandidate
+		err        error
+	}
+	results := make(chan result, len(searchPlatforms))
+	for _, platform := range searchPlatforms {
+		go func(name, prefix string) {
+			cands, err := y.searchPlatform(name, prefix, query, perPlatform)
+			results <- result{candidates: cands, err: err}
+		}(platform.name, platform.prefix)
+	}
+
+	var merged []YTCandidate
+	var firstErr error
+	for range searchPlatforms {
+		r := <-results
+		if r.err != nil {
+			if firstErr == nil {
+				firstErr = r.err
+			}
+			continue
+		}
+		merged = append(merged, r.candidates...)
+	}
+	if len(merged) == 0 {
+		if firstErr != nil {
+			return nil, firstErr
+		}
+		return nil, fmt.Errorf("no results for %q on any platform", query)
+	}
+	return merged, nil
+}
+
+// searchPlatform lists search results from one platform without extracting
+// them. The print order puts the title last so pipes inside titles survive.
+func (y *YouTubeDownloader) searchPlatform(name, prefix, query string, count int) ([]YTCandidate, error) {
 	args := []string{
 		"--no-playlist",
 		"--no-warnings",
 		"--quiet",
 		"--flat-playlist",
 		"--socket-timeout", "15", "--retries", "2",
-		"--print", "%(id)s|%(title)s|%(duration)s|%(live_status)s",
-		"--default-search", fmt.Sprintf("ytsearch%d", count),
+		"--print", "%(id)s|%(duration)s|%(live_status)s|%(url)s|%(title)s",
+		"--default-search", fmt.Sprintf("%s%d", prefix, count),
+		// A user-controlled query starting with "-" would otherwise be parsed
+		// as yt-dlp options (argument injection).
+		"--",
 		query,
 	}
 	out, err := y.runOutput(args)
@@ -140,27 +272,38 @@ func (y *YouTubeDownloader) SearchCandidates(query string, count int) ([]YTCandi
 
 	var candidates []YTCandidate
 	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		parts := strings.SplitN(strings.TrimSpace(line), "|", 4)
-		if len(parts) < 3 || parts[0] == "" || parts[0] == "NA" {
-			continue
+		if candidate, ok := parseFlatSearchLine(line, name); ok {
+			candidates = append(candidates, candidate)
 		}
-		liveStatus := ""
-		if len(parts) > 3 {
-			liveStatus = strings.TrimSpace(parts[3])
-		}
-		if ytSkipLiveStatuses[liveStatus] {
-			continue
-		}
-		candidate := YTCandidate{ID: parts[0], Title: parts[1], LiveStatus: liveStatus}
-		if seconds, parseErr := jsonNumberToInt64(json.RawMessage(strings.TrimSpace(parts[2]))); parseErr == nil {
-			candidate.DurationSec = int(seconds)
-		}
-		candidates = append(candidates, candidate)
-	}
-	if len(candidates) == 0 {
-		return nil, fmt.Errorf("youtube search returned no results for %q", query)
 	}
 	return candidates, nil
+}
+
+// parseFlatSearchLine parses one flat-search line in the print order
+// id|duration|live_status|url|title (title last: it may contain pipes).
+func parseFlatSearchLine(line, platform string) (YTCandidate, bool) {
+	parts := strings.SplitN(strings.TrimSpace(line), "|", 5)
+	if len(parts) < 4 || parts[0] == "" || parts[0] == "NA" {
+		return YTCandidate{}, false
+	}
+	liveStatus := strings.TrimSpace(parts[2])
+	if ytSkipLiveStatuses[liveStatus] {
+		return YTCandidate{}, false
+	}
+	candidate := YTCandidate{
+		ID:         parts[0],
+		Title:      strings.TrimSpace(parts[4]),
+		LiveStatus: liveStatus,
+		Platform:   platform,
+		URL:        strings.TrimSpace(parts[3]),
+	}
+	if seconds, parseErr := jsonNumberToInt64(json.RawMessage(strings.TrimSpace(parts[1]))); parseErr == nil {
+		candidate.DurationSec = int(seconds)
+	}
+	if candidate.Title == "" {
+		candidate.Title = candidate.ID
+	}
+	return candidate, true
 }
 
 // ytJunkWords mark uploads whose audio is not the plain studio track. They
@@ -279,15 +422,16 @@ func (y *YouTubeDownloader) DownloadURL(rawURL, outputBase string) (string, stri
 		}
 	}
 
-	args := []string{
-		"--no-playlist",
-		"--no-warnings",
-		"--no-progress",
-		"-f", "bestaudio/best",
-		"-x", "--audio-format", "mp3", "--audio-quality", "320K",
-		"--embed-metadata",
-		"--write-thumbnail", "--convert-thumbnails", "jpg",
+	if !strings.HasPrefix(rawURL, "http://") && !strings.HasPrefix(rawURL, "https://") {
+		return "", "", fmt.Errorf("only http(s) URLs are supported, got %q", rawURL)
 	}
+
+	args := append(y.baseExtractArgs(),
+		"--no-progress",
+		"--write-thumbnail", "--convert-thumbnails", "jpg",
+		// Direct user links must not be able to fill the disk.
+		"--max-filesize", strconv.FormatInt(maxDownloadBytes(), 10),
+		"-o", outputBase+".%(ext)s", rawURL)
 	if ffmpeg := strings.TrimSpace(os.Getenv("FFMPEG_BIN")); ffmpeg != "" {
 		args = append(args, "--ffmpeg-location", filepath.Dir(ffmpeg))
 	}
@@ -297,7 +441,8 @@ func (y *YouTubeDownloader) DownloadURL(rawURL, outputBase string) (string, stri
 		return "", "", err
 	}
 	mp3Path := outputBase + ".mp3"
-	if err := ensureMP3(outputBase); err != nil {
+	// outputBase carries no extension; the produced file is outputBase+".mp3".
+	if err := ensureMP3(mp3Path); err != nil {
 		return "", "", err
 	}
 	thumbPath := ""
@@ -351,9 +496,18 @@ func (y *YouTubeDownloader) runOutput(args []string) (string, error) {
 		if len(preview) > 400 {
 			preview = preview[len(preview)-400:]
 		}
-		return "", fmt.Errorf("yt-dlp: %w: %s", err, preview)
+		return "", fmt.Errorf("yt-dlp: %w: %s", err, sanitizeErrTail(preview))
 	}
 	return string(output), nil
+}
+
+// maxDownloadBytes is the per-file disk budget for direct downloads.
+func maxDownloadBytes() int64 {
+	mb, err := strconv.ParseInt(strings.TrimSpace(os.Getenv("TELEGRAM_MAX_UPLOAD_MB")), 10, 64)
+	if err != nil || mb <= 0 {
+		mb = 2000
+	}
+	return mb * 1024 * 1024
 }
 
 // ensureMP3 verifies that yt-dlp's extraction produced the expected .mp3 file.
@@ -376,4 +530,14 @@ func ensureMP3(outputPath string) error {
 func fileExists(path string) bool {
 	stat, err := os.Stat(path)
 	return err == nil && !stat.IsDir()
+}
+
+// errTailPathRegex matches host filesystem paths leaked into tool output.
+var errTailPathRegex = regexp.MustCompile(`/home/[^\s"']+`)
+
+// sanitizeErrTail strips host paths and file:// markers from error tails
+// before they are shown in the chat.
+func sanitizeErrTail(s string) string {
+	s = strings.ReplaceAll(s, "file://", "")
+	return errTailPathRegex.ReplaceAllString(s, "/home/…")
 }

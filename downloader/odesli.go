@@ -27,7 +27,8 @@ type OdesliSong struct {
 	Artist       string
 	ThumbnailURL string
 	DurationMs   int64
-	Type         string // "song" for tracks; albums and playlists fail here
+	Type         string // "song" or "album"
+	SpotifyURL   string // canonical spotify link, when the catalog has it
 }
 
 const odesliUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"
@@ -74,12 +75,27 @@ func (c *OdesliClient) ResolveSong(rawURL string) (*OdesliSong, error) {
 	}
 
 	durationMs, _ := jsonNumberToInt64(json.RawMessage(entity.Duration))
+
+	spotifyURL := ""
+	for _, section := range parsed.Props.PageProps.PageData.Sections {
+		for _, link := range section.Links {
+			if link.Platform == "spotify" && strings.TrimSpace(link.URL) != "" {
+				spotifyURL = strings.TrimSpace(link.URL)
+				break
+			}
+		}
+		if spotifyURL != "" {
+			break
+		}
+	}
+
 	return &OdesliSong{
 		Title:        strings.TrimSpace(entity.Title),
 		Artist:       strings.TrimSpace(entity.ArtistName),
 		ThumbnailURL: strings.TrimSpace(entity.ThumbnailURL),
 		DurationMs:   durationMs,
 		Type:         strings.TrimSpace(entity.Type),
+		SpotifyURL:   spotifyURL,
 	}, nil
 }
 
@@ -136,6 +152,12 @@ type odesliNextData struct {
 					Duration     json.RawMessage `json:"duration"`
 					Type         string          `json:"type"`
 				} `json:"entityData"`
+				Sections []struct {
+					Links []struct {
+						Platform string `json:"platform"`
+						URL      string `json:"url"`
+					} `json:"links"`
+				} `json:"sections"`
 			} `json:"pageData"`
 		} `json:"pageProps"`
 	} `json:"props"`

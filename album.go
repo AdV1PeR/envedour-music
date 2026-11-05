@@ -1,0 +1,510 @@
+package main
+
+import (
+	"archive/zip"
+	"fmt"
+	"io"
+	"log"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"envedour-music/downloader"
+
+	"gopkg.in/telebot.v3"
+)
+
+// ---- Album jobs ----
+
+type albumTrack struct {
+	Artist      string
+	Title       string
+	DurationSec int
+}
+
+type albumJob struct {
+	AlbumArtist string
+	AlbumTitle  string
+	CoverURL    string
+	Source      string // where the track list came from, for the confirmation card
+	Tracks      []albumTrack
+	CreatedAt   time.Time
+}
+
+const albumJobTTL = time.Hour
+
+var (
+	albumJobs   = make(map[int64]*albumJob)
+	albumJobsMu sync.Mutex
+)
+
+func setAlbumJob(chatID int64, job *albumJob) {
+	albumJobsMu.Lock()
+	defer albumJobsMu.Unlock()
+	for id, j := range albumJobs {
+		if time.Since(j.CreatedAt) > albumJobTTL {
+			delete(albumJobs, id)
+		}
+	}
+	albumJobs[chatID] = job
+}
+
+func getAlbumJob(chatID int64) (*albumJob, bool) {
+	albumJobsMu.Lock()
+	defer albumJobsMu.Unlock()
+	job, ok := albumJobs[chatID]
+	if !ok || time.Since(job.CreatedAt) > albumJobTTL {
+		return nil, false
+	}
+	return job, true
+}
+
+// maxAlbumTracks caps playlists: a full download runs track-by-track and a
+// 200-row playlist would hold a pipeline slot for hours.
+const maxAlbumTracks = 40
+
+// albumJobFromTracks packs a track list into a job, capping playlists and
+// reporting the cut.
+func albumJobFromTracks(albumArtist, albumTitle, coverURL, source string, tracks []albumTrack) *albumJob {
+	job := &albumJob{
+		AlbumArtist: albumArtist,
+		AlbumTitle:  albumTitle,
+		CoverURL:    coverURL,
+		Source:      source,
+		CreatedAt:   time.Now(),
+	}
+	if len(tracks) > maxAlbumTracks {
+		job.Tracks = tracks[:maxAlbumTracks]
+	} else {
+		job.Tracks = tracks
+	}
+	return job
+}
+
+func albumJobLabel(job *albumJob) string {
+	label := joinNonEmpty(" — ", job.AlbumArtist, job.AlbumTitle)
+	if label == "" {
+		label = "альбом"
+	}
+	return label
+}
+
+// sendAlbumConfirm posts the track-list card with the delivery choice.
+func sendAlbumConfirm(c telebot.Context, b *telebot.Bot, job *albumJob) error {
+	setAlbumJob(c.Chat().ID, job)
+
+	menu := &telebot.ReplyMarkup{}
+	menu.Inline(
+		menu.Row(
+			menu.Data("📦 Архив (без сжатия)", "albzip|0"),
+			menu.Data("📨 По очереди", "albseq|0"),
+		),
+	)
+
+	cut := ""
+	if cutCount := len(job.Tracks); cutCount == maxAlbumTracks {
+		cut = "\n⚠️ Плейлист обрезан до " + strconv.Itoa(maxAlbumTracks) + " треков."
+	}
+	totalSec := 0
+	for _, t := range job.Tracks {
+		totalSec += t.DurationSec
+	}
+	approx := ""
+	if totalSec > 0 {
+		approx = fmt.Sprintf(", ~%d мин музыки", (totalSec+59)/60)
+	}
+
+	text := fmt.Sprintf("📀 %s\n%d треков%s\nИсточник: %s.%s\n\nКак доставить?",
+		albumJobLabel(job), len(job.Tracks), approx, job.Source, cut)
+	if c.Callback() != nil {
+		return c.Edit(text, menu)
+	}
+	_, _ = b.Send(c.Chat(), text, menu)
+	return nil
+}
+
+// handleAlbumLink resolves an album/playlist link from Spotify, Apple Music
+// or Deezer into an album job and shows the delivery choice.
+func handleAlbumLink(c telebot.Context, b *telebot.Bot, link string) error {
+	statusMsg, err := b.Send(c.Chat(), "📀 Собираю трек-лист...")
+	if err != nil {
+		return err
+	}
+
+	job, jobErr := resolveAlbumJob(link)
+	if jobErr != nil {
+		_, _ = b.Edit(statusMsg, "❌ "+jobErr.Error())
+		return jobErr
+	}
+	_ = b.Delete(statusMsg)
+	return sendAlbumConfirm(c, b, job)
+}
+
+// resolveAlbumJob builds an album job from any supported album link.
+func resolveAlbumJob(link string) (*albumJob, error) {
+	// Spotify: embed pages serve albums and playlists without authentication.
+	if entityType, entityID, err := downloader.SpotifyEntityID(link); err == nil {
+		if entityType == "track" {
+			return nil, fmt.Errorf("это ссылка на трек — пришли ссылку на альбом или плейлист")
+		}
+		collection, err := downloader.FetchSpotifyEmbedCollection("https://open.spotify.com/embed/" + entityType + "/" + entityID)
+		if err != nil {
+			return nil, fmt.Errorf("spotify: %w", err)
+		}
+		job := &albumJob{
+			AlbumArtist: collection.Artist,
+			AlbumTitle:  collection.Name,
+			CoverURL:    collection.CoverURL,
+			Source:      "Spotify " + collection.Type,
+		}
+		for _, t := range collection.Tracks {
+			if !t.Playable {
+				continue // region-locked or removed rows would fail anyway
+			}
+			track := albumTrack{Artist: t.Artist, Title: t.Title}
+			if t.DurationMs > 0 {
+				track.DurationSec = int(t.DurationMs / 1000)
+			}
+			job.Tracks = append(job.Tracks, track)
+		}
+		if len(job.Tracks) == 0 {
+			return nil, fmt.Errorf("spotify: в %s нет доступных треков", collection.Type)
+		}
+		return job, nil
+	}
+
+	// Apple Music: iTunes lookup.
+	if collectionID, ok := downloader.ParseAppleAlbumID(link); ok {
+		tracks, meta, err := downloader.ITunesAlbumTracks(collectionID)
+		if err != nil {
+			return nil, fmt.Errorf("apple music: %w", err)
+		}
+		job := &albumJob{
+			AlbumArtist: meta.Artist,
+			AlbumTitle:  meta.Title,
+			CoverURL:    meta.CoverURL,
+			Source:      "Apple Music",
+		}
+		for _, t := range tracks {
+			job.Tracks = append(job.Tracks, albumTrack{Artist: t.Artist, Title: t.Title, DurationSec: t.DurationSec})
+		}
+		return job, nil
+	}
+
+	// Deezer: public album API.
+	if albumID, ok := downloader.ParseDeezerAlbumID(link); ok {
+		tracks, artist, err := downloader.DeezerAlbumTracks(albumID)
+		if err != nil {
+			return nil, fmt.Errorf("deezer: %w", err)
+		}
+		job := &albumJob{
+			AlbumArtist: artist,
+			AlbumTitle:  "Deezer альбом " + albumID,
+			Source:      "Deezer",
+		}
+		for _, t := range tracks {
+			job.Tracks = append(job.Tracks, albumTrack{Artist: t.Artist, Title: t.Title, DurationSec: t.DurationSec})
+		}
+		return job, nil
+	}
+
+	return nil, fmt.Errorf("не распознал ссылку на альбом — поддерживаются Spotify, Apple Music и Deezer")
+}
+
+// handleAlbumSearchCommand implements /album <query> via the iTunes catalog.
+func handleAlbumSearchCommand(c telebot.Context, b *telebot.Bot, query string) error {
+	if query == "" {
+		return c.Send("Usage: /album <запрос> — например: /album random access memories")
+	}
+
+	progress, err := b.Send(c.Chat(), fmt.Sprintf("📀 Ищу альбомы %q в iTunes и Deezer...", query))
+	if err != nil {
+		return err
+	}
+
+	menu := &telebot.ReplyMarkup{}
+	var rows []telebot.Row
+
+	itunesAlbums, itunesErr := downloader.ITunesSearchAlbums(query, 5)
+	for _, album := range itunesAlbums {
+		label := truncateRunes(joinNonEmpty(" — ", album.Artist, album.Title), 44)
+		label = fmt.Sprintf("%s (%d", label, album.TrackCount)
+		if album.Year != "" {
+			label += ", " + album.Year
+		}
+		label += ") [iTunes]"
+		rows = append(rows, menu.Row(menu.Data(label, fmt.Sprintf("albgo|%d", album.CollectionID))))
+	}
+
+	deezerAlbums, deezerErr := downloader.DeezerSearchAlbums(query, 5)
+	for _, album := range deezerAlbums {
+		label := truncateRunes(joinNonEmpty(" — ", album.Artist, album.Title), 44)
+		label = fmt.Sprintf("%s (%d) [Deezer]", label, album.TrackCount)
+		rows = append(rows, menu.Row(menu.Data(label, fmt.Sprintf("albgo|dz:%s", album.ID))))
+	}
+
+	if itunesErr != nil && deezerErr != nil {
+		_, _ = b.Edit(progress, "❌ Ни iTunes, ни Deezer не нашли альбомы: "+itunesErr.Error()+" / "+deezerErr.Error())
+		return itunesErr
+	}
+	if len(rows) == 0 {
+		_, _ = b.Edit(progress, fmt.Sprintf("❌ Альбомы по %q не нашлись.", query))
+		return nil
+	}
+
+	menu.Inline(rows...)
+	_, _ = b.Edit(progress, fmt.Sprintf("📀 Альбомы по %q:", query), menu)
+	return nil
+}
+
+// handleAlbumGoCallback loads the chosen album's track list and shows the
+// delivery choice.
+func handleAlbumGoCallback(c telebot.Context, b *telebot.Bot, idStr string) error {
+	_ = c.Respond(&telebot.CallbackResponse{Text: "Загружаю трек-лист..."})
+
+	var job *albumJob
+	if strings.HasPrefix(idStr, "dz:") {
+		tracks, artist, err := downloader.DeezerAlbumTracks(strings.TrimPrefix(idStr, "dz:"))
+		if err != nil {
+			_, _ = b.Edit(c.Message(), "❌ "+err.Error())
+			return err
+		}
+		job = &albumJob{AlbumArtist: artist, AlbumTitle: "Deezer альбом", Source: "Deezer"}
+		for _, t := range tracks {
+			job.Tracks = append(job.Tracks, albumTrack{Artist: t.Artist, Title: t.Title, DurationSec: t.DurationSec})
+		}
+	} else {
+		collectionID, parseErr := strconv.ParseInt(idStr, 10, 64)
+		if parseErr != nil {
+			return c.Respond(&telebot.CallbackResponse{Text: "Неверный идентификатор альбома."})
+		}
+		tracks, meta, loadErr := downloader.ITunesAlbumTracks(collectionID)
+		if loadErr != nil {
+			_, _ = b.Edit(c.Message(), "❌ "+loadErr.Error())
+			return loadErr
+		}
+		job = &albumJob{
+			AlbumArtist: meta.Artist,
+			AlbumTitle:  meta.Title,
+			CoverURL:    meta.CoverURL,
+			Source:      "iTunes",
+		}
+		for _, t := range tracks {
+			job.Tracks = append(job.Tracks, albumTrack{Artist: t.Artist, Title: t.Title, DurationSec: t.DurationSec})
+		}
+	}
+	if job.AlbumTitle == "" {
+		job.AlbumTitle = "Без названия"
+	}
+	return sendAlbumConfirm(c, b, job)
+}
+
+// albumRunning guards against double-tapping a delivery button.
+var (
+	albumRunning   = make(map[int64]bool)
+	albumRunningMu sync.Mutex
+)
+
+// handleAlbumDeliveryCallback starts the chosen delivery mode.
+func handleAlbumDeliveryCallback(c telebot.Context, b *telebot.Bot, mode string) error {
+	albumRunningMu.Lock()
+	if albumRunning[c.Chat().ID] {
+		albumRunningMu.Unlock()
+		return c.Respond(&telebot.CallbackResponse{Text: "Этот альбом уже качается — дождись окончания."})
+	}
+	albumRunning[c.Chat().ID] = true
+	albumRunningMu.Unlock()
+	defer func() {
+		albumRunningMu.Lock()
+		delete(albumRunning, c.Chat().ID)
+		albumRunningMu.Unlock()
+	}()
+
+	job, ok := getAlbumJob(c.Chat().ID)
+	if !ok {
+		return c.Respond(&telebot.CallbackResponse{Text: "Задание устарело — пришли ссылку на альбом заново."})
+	}
+	_ = c.Respond(&telebot.CallbackResponse{Text: "Starting album download..."})
+
+	statusMsg := c.Message()
+	_, _ = b.Edit(statusMsg,
+		fmt.Sprintf("📀 %s: скачиваю %d треков (%s)...", albumJobLabel(job), len(job.Tracks), mode),
+		&telebot.ReplyMarkup{})
+
+	return runAlbumDelivery(c, b, statusMsg, job, mode)
+}
+
+// runAlbumDelivery downloads every track through the regular source chain and
+// delivers the album either as a store-mode ZIP or one audio message at a time.
+func runAlbumDelivery(c telebot.Context, b *telebot.Bot, statusMsg *telebot.Message, job *albumJob, mode string) error {
+	// A slot is held per track, not for the whole album: a 40-track run would
+	// otherwise starve single-track users for the better part of an hour.
+
+	tmpDir, err := newTempDir()
+	if err != nil {
+		_, _ = b.Edit(statusMsg, fmt.Sprintf("❌ Error creating temp directory: %v", err))
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	albumTmp := filepath.Join(tmpDir, "album")
+	if err := os.MkdirAll(albumTmp, 0o755); err != nil {
+		return err
+	}
+
+	coverPath := ""
+	if job.CoverURL != "" {
+		coverName := filepath.Join(albumTmp, "cover.jpg")
+		if err := downloadFile(job.CoverURL, coverName); err == nil {
+			coverPath = coverName
+		} else {
+			log.Printf("album cover download failed: %v", err)
+		}
+	}
+
+	var kept []string
+	var failed []string
+	total := len(job.Tracks)
+
+	for i, t := range job.Tracks {
+		trackStatus := fmt.Sprintf("📀 %s — %d/%d: %s...",
+			albumJobLabel(job), i+1, total, truncateRunes(t.Title, 50))
+		release := acquireDownloadSlot(b, statusMsg, trackStatus)
+		artist := t.Artist
+		if artist == "" {
+			artist = job.AlbumArtist
+		}
+		_, _ = b.Edit(statusMsg, trackStatus, &telebot.ReplyMarkup{})
+
+		base := fmt.Sprintf("%02d - %s", i+1, sanitizeFilename(joinNonEmpty(" - ", artist, t.Title)))
+		if base == "" {
+			base = fmt.Sprintf("%02d - track", i+1)
+		}
+		req := trackRequest{Artist: artist, Title: t.Title, DurationSec: t.DurationSec}
+		audioPath, dlErr := downloadFromChain(req, filepath.Join(albumTmp, base), func(string) {})
+		if dlErr != nil {
+			log.Printf("album track %d/%d failed: %v", i+1, total, dlErr)
+			failed = append(failed, fmt.Sprintf("%02d %s", i+1, truncateRunes(t.Title, 40)))
+			continue
+		}
+
+		audioPath = embedAudioMetadata(audioPath, artist, t.Title, coverPath)
+		release()
+
+		if mode == "zip" {
+			kept = append(kept, audioPath)
+			continue
+		}
+
+		// Sequential mode: send each track right away; the slot was released
+		// above, so the upload never starves other downloads.
+		fileName := filepath.Base(audioPath)
+		if err := uploadAudio(c, b, statusMsg, audioPath, fileName, artist, t.Title, coverPath); err != nil {
+			failed = append(failed, fmt.Sprintf("%02d %s", i+1, truncateRunes(t.Title, 40)))
+		}
+	}
+
+	finalText := ""
+	switch mode {
+	case "zip":
+		if len(kept) == 0 {
+			finalText = fmt.Sprintf("❌ Ни один трек альбома скачать не удалось (%d пропущено).", len(failed))
+			_, _ = b.Edit(statusMsg, finalText)
+			return fmt.Errorf("album zip: all tracks failed")
+		}
+		zipPath := filepath.Join(tmpDir, sanitizeFilename(albumJobLabel(job))+".zip")
+		if err := zipStore(kept, coverPath, zipPath); err != nil {
+			_, _ = b.Edit(statusMsg, "❌ Не удалось собрать архив: "+err.Error())
+			return err
+		}
+		stat, err := os.Stat(zipPath)
+		if err != nil || stat.Size() == 0 {
+			_, _ = b.Edit(statusMsg, "❌ Архив получился пустым.")
+			return fmt.Errorf("zip is empty")
+		}
+		if maxBytes := envInt64("TELEGRAM_MAX_UPLOAD_MB", 2000) * 1024 * 1024; stat.Size() > maxBytes {
+			_, _ = b.Edit(statusMsg, fmt.Sprintf("❌ Архив %s больше лимита %s — качай треки по очереди.",
+				humanSize(stat.Size()), humanSize(maxBytes)))
+			return fmt.Errorf("zip too large")
+		}
+		_, _ = b.Edit(statusMsg, fmt.Sprintf("⬆️ Отправляю архив %s...", humanSize(stat.Size())))
+
+		doc := &telebot.Document{
+			File:     telebot.FromDisk(zipPath),
+			FileName: filepath.Base(zipPath),
+			MIME:     "application/zip",
+		}
+		if thumb := makeCoverThumbnail(coverPath, tmpDir); thumb != "" {
+			doc.Thumbnail = &telebot.Photo{File: telebot.FromDisk(thumb)}
+		}
+		if err := c.Send(doc); err != nil {
+			_, _ = b.Edit(statusMsg, "❌ Upload failed: "+err.Error())
+			return err
+		}
+		finalText = fmt.Sprintf("✅ Альбом готов: %d/%d треков в архиве.", len(kept), total)
+	default:
+		sent := total - len(failed)
+		finalText = fmt.Sprintf("✅ Готово: %d/%d треков отправлено.", sent, total)
+	}
+	if len(failed) > 0 {
+		finalText += "\n⏭️ Пропущены (не нашлись/упали):\n" + strings.Join(failed, "\n")
+	}
+	_, _ = b.Edit(statusMsg, finalText)
+	return nil
+}
+
+// zipStore packs the files into an uncompressed (store) archive: FLAC and
+// MP3 are already compressed, and store mode is much cheaper on the CPU.
+func zipStore(filePaths []string, coverPath, zipPath string) error {
+	out, err := os.Create(zipPath)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+
+	writer := zip.NewWriter(out)
+	add := func(path, name string) error {
+		info, err := os.Stat(path)
+		if err != nil {
+			return err
+		}
+		header, err := zip.FileInfoHeader(info)
+		if err != nil {
+			return err
+		}
+		header.Name = name
+		header.Method = zip.Store
+		entry, err := writer.CreateHeader(header)
+		if err != nil {
+			return err
+		}
+		file, err := os.Open(path)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		_, err = io.Copy(entry, file)
+		return err
+	}
+
+	if coverPath != "" {
+		if err := add(coverPath, "cover.jpg"); err != nil {
+			log.Printf("zip: cover skipped: %v", err)
+		}
+	}
+	for _, path := range filePaths {
+		if err := add(path, filepath.Base(path)); err != nil {
+			writer.Close()
+			out.Close()
+			os.Remove(zipPath)
+			return err
+		}
+	}
+	if err := writer.Close(); err != nil {
+		return err
+	}
+	return out.Close()
+}

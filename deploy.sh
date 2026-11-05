@@ -10,17 +10,26 @@ REMOTE_DIR=/home/adviper/services/envedour-music
 echo "📦 Building arm64 binary locally..."
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o envedour-music .
 
-echo "📤 Syncing sources to $HOST..."
-ssh "$HOST" "mkdir -p $REMOTE_DIR/downloader $REMOTE_DIR/spotify"
-scp -q main.go metadata.go metadata_test.go go.mod go.sum README.md .env.example build.sh envedour-music.service "$HOST:$REMOTE_DIR/"
-scp -q downloader/*.go "$HOST:$REMOTE_DIR/downloader/"
-scp -q spotify/*.go "$HOST:$REMOTE_DIR/spotify/"
+echo "📤 Syncing sources to $HOST (staged in /tmp/envedour-deploy)..."
+ssh "$HOST" "mkdir -p /tmp/envedour-deploy/downloader /tmp/envedour-deploy/spotify"
+ssh "$HOST" "chmod 600 $REMOTE_DIR/.env 2>/dev/null || true"
+scp -q main.go metadata.go metadata_test.go go.mod go.sum README.md .env.example build.sh envedour-music.service "$HOST:/tmp/envedour-deploy/"
+scp -q downloader/*.go "$HOST:/tmp/envedour-deploy/downloader/"
+scp -q spotify/*.go "$HOST:/tmp/envedour-deploy/spotify/"
 
-echo "📤 Uploading binary (atomic rename)..."
-scp -q envedour-music "$HOST:$REMOTE_DIR/envedour-music.new"
-ssh "$HOST" "chmod +x $REMOTE_DIR/envedour-music.new && mv $REMOTE_DIR/envedour-music.new $REMOTE_DIR/envedour-music"
+echo "📤 Uploading binary to staging (dir is owned by the service user)..."
+ssh "$HOST" "mkdir -p /tmp/envedour-deploy"
+scp -q envedour-music "$HOST:/tmp/envedour-deploy/envedour-music"
+ssh "$HOST" "chmod +x /tmp/envedour-deploy/envedour-music"
 
-echo "🔧 Applying slskd resource limits (cpus 1.5, mem 512m)..."
+echo "🔧 Applying slskd resource limits + log caps..."
+ssh "$HOST" "grep -q 'max-size' ~/services/slskd/docker-compose.yml || python3 - <<'PYEOF'
+src = open('/home/adviper/services/slskd/docker-compose.yml').read()
+if 'max-size' not in src:
+    src = src.replace('    ports:', '    logging:\n      driver: json-file\n      options:\n        max-size: \"10m\"\n        max-file: \"3\"\n    ports:', 1)
+    open('/home/adviper/services/slskd/docker-compose.yml', 'w').write(src)
+    print('log limits added')
+PYEOF"
 ssh "$HOST" "cat > ~/services/slskd/docker-compose.yml <<'EOF'
 services:
   slskd:
@@ -46,4 +55,4 @@ ssh "$HOST" "systemctl is-active envedour-music; docker ps --format '{{.Names}}:
 
 echo
 echo "NEXT STEP (needs your sudo):"
-echo "  ssh -t $HOST 'sudo systemctl restart envedour-music'"
+echo "  ssh -t $HOST 'sudo install -o envedour-music -g envedour-music -m 755 /tmp/envedour-deploy/envedour-music $REMOTE_DIR/envedour-music && sudo systemctl restart envedour-music'"
