@@ -183,4 +183,4 @@ the binary and restarts the service.
 
 ## License
 
-See [LICENSE](LICENSE).
+[MIT](LICENSE) — do whatever you want, at your own responsibility.
