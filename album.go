@@ -359,25 +359,77 @@ func handleAlbumGoCallback(c telebot.Context, b *telebot.Bot, idStr string) erro
 	return sendAlbumConfirm(c, b, job, callback)
 }
 
-// albumRunning guards against double-tapping a delivery button.
+// albumRunning guards against double-tapping a delivery button;
+// albumPending stores a delivery queued while another album is running.
 var (
-	albumRunning   = make(map[int64]bool)
-	albumRunningMu sync.Mutex
+	albumRunning = make(map[int64]bool)
+	albumPending = make(map[int64]*albumPendingDelivery)
+	albumStateMu sync.Mutex
 )
+
+type albumPendingDelivery struct {
+	mode     string
+	callback string
+}
+
+// enqueueAlbumPending stores a delivery to start after the current one.
+func enqueueAlbumPending(chatID int64, mode, callback string) {
+	albumStateMu.Lock()
+	defer albumStateMu.Unlock()
+	albumPending[chatID] = &albumPendingDelivery{mode: mode, callback: callback}
+}
+
+// takeAlbumPending pops a queued delivery, if any.
+func takeAlbumPending(chatID int64) (mode, callback string, ok bool) {
+	albumStateMu.Lock()
+	defer albumStateMu.Unlock()
+	pending, has := albumPending[chatID]
+	if !has {
+		return "", "", false
+	}
+	delete(albumPending, chatID)
+	return pending.mode, pending.callback, true
+}
 
 // handleAlbumDeliveryCallback starts the chosen delivery mode.
 func handleAlbumDeliveryCallback(c telebot.Context, b *telebot.Bot, mode, rest string) error {
-	albumRunningMu.Lock()
+	albumStateMu.Lock()
 	if albumRunning[c.Chat().ID] {
-		albumRunningMu.Unlock()
-		return c.Respond(&telebot.CallbackResponse{Text: "Этот альбом уже качается — дождись окончания."})
+		albumPending[c.Chat().ID] = &albumPendingDelivery{mode: mode, callback: rest}
+		albumStateMu.Unlock()
+		return c.Respond(&telebot.CallbackResponse{Text: "⏳ Поставил в очередь — начну сразу после текущего альбома."})
 	}
 	albumRunning[c.Chat().ID] = true
-	albumRunningMu.Unlock()
+	albumStateMu.Unlock()
 	defer func() {
-		albumRunningMu.Lock()
+		albumStateMu.Lock()
 		delete(albumRunning, c.Chat().ID)
-		albumRunningMu.Unlock()
+		pending, has := albumPending[c.Chat().ID]
+		if has {
+			delete(albumPending, c.Chat().ID)
+		}
+		albumStateMu.Unlock()
+		if has {
+			go func() {
+				albumStateMu.Lock()
+				albumRunning[c.Chat().ID] = true
+				albumStateMu.Unlock()
+				job, jobErr := resolveAlbumJobForSource(pending.callback)
+				if jobErr != nil {
+					log.Printf("queued album failed to resolve: %v", jobErr)
+					return
+				}
+				statusMsg, sendErr := b.Send(c.Chat(), fmt.Sprintf("📀 Начинаю доставку из очереди: %s (%d треков)...",
+					albumJobLabel(job), len(job.Tracks)))
+				if sendErr != nil {
+					log.Printf("queued album delivery: failed to send status: %v", sendErr)
+					return
+				}
+				if runErr := runAlbumDelivery(c, b, statusMsg, job, pending.mode); runErr != nil {
+					log.Printf("queued album delivery failed: %v", runErr)
+				}
+			}()
+		}
 	}()
 
 	job, jobErr := resolveAlbumJobForSource(rest)
