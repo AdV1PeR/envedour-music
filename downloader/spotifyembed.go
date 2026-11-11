@@ -32,7 +32,7 @@ type SpotifyEmbedTrack struct {
 	UnplayableReason string
 }
 
-var spotifyEmbedURLRegex = regexp.MustCompile(`(?:open\.spotify\.com/(?:intl-[a-z]+/)?)(album|playlist)/([A-Za-z0-9]+)`)
+var spotifyEmbedURLRegex = regexp.MustCompile(`(?:open\.spotify\.com/(?:embed/)?(?:intl-[a-z]+/)?)(album|playlist)/([A-Za-z0-9]+)`)
 
 // FetchSpotifyEmbedCollection scrapes the embed page of a Spotify album or
 // playlist URL and returns its track list.
