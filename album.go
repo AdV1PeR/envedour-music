@@ -10,7 +10,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"envedour-music/downloader"
 
@@ -30,36 +29,8 @@ type albumJob struct {
 	AlbumTitle  string
 	CoverURL    string
 	Source      string // where the track list came from, for the confirmation card
+	Callback    string // "src|id" payload embedded into the delivery buttons
 	Tracks      []albumTrack
-	CreatedAt   time.Time
-}
-
-const albumJobTTL = time.Hour
-
-var (
-	albumJobs   = make(map[int64]*albumJob)
-	albumJobsMu sync.Mutex
-)
-
-func setAlbumJob(chatID int64, job *albumJob) {
-	albumJobsMu.Lock()
-	defer albumJobsMu.Unlock()
-	for id, j := range albumJobs {
-		if time.Since(j.CreatedAt) > albumJobTTL {
-			delete(albumJobs, id)
-		}
-	}
-	albumJobs[chatID] = job
-}
-
-func getAlbumJob(chatID int64) (*albumJob, bool) {
-	albumJobsMu.Lock()
-	defer albumJobsMu.Unlock()
-	job, ok := albumJobs[chatID]
-	if !ok || time.Since(job.CreatedAt) > albumJobTTL {
-		return nil, false
-	}
-	return job, true
 }
 
 // maxAlbumTracks caps playlists: a full download runs track-by-track and a
@@ -74,7 +45,6 @@ func albumJobFromTracks(albumArtist, albumTitle, coverURL, source string, tracks
 		AlbumTitle:  albumTitle,
 		CoverURL:    coverURL,
 		Source:      source,
-		CreatedAt:   time.Now(),
 	}
 	if len(tracks) > maxAlbumTracks {
 		job.Tracks = tracks[:maxAlbumTracks]
@@ -92,15 +62,15 @@ func albumJobLabel(job *albumJob) string {
 	return label
 }
 
-// sendAlbumConfirm posts the track-list card with the delivery choice.
-func sendAlbumConfirm(c telebot.Context, b *telebot.Bot, job *albumJob) error {
-	setAlbumJob(c.Chat().ID, job)
-
+// sendAlbumConfirm posts the track-list card with the delivery choice. The
+// buttons carry the album source ("spa|<id>", "ap|<id>", …) so the delivery
+// survives bot restarts — no server-side job state exists.
+func sendAlbumConfirm(c telebot.Context, b *telebot.Bot, job *albumJob, callback string) error {
 	menu := &telebot.ReplyMarkup{}
 	menu.Inline(
 		menu.Row(
-			menu.Data("📦 Архив (без сжатия)", "albzip|0"),
-			menu.Data("📨 По очереди", "albseq|0"),
+			menu.Data("📦 Архив (без сжатия)", "albzip|"+callback),
+			menu.Data("📨 По очереди", "albseq|"+callback),
 		),
 	)
 
@@ -134,25 +104,27 @@ func handleAlbumLink(c telebot.Context, b *telebot.Bot, link string) error {
 		return err
 	}
 
-	job, jobErr := resolveAlbumJob(link)
+	job, callback, jobErr := resolveAlbumJob(link)
 	if jobErr != nil {
 		_, _ = b.Edit(statusMsg, "❌ "+jobErr.Error())
 		return jobErr
 	}
 	_ = b.Delete(statusMsg)
-	return sendAlbumConfirm(c, b, job)
+	return sendAlbumConfirm(c, b, job, callback)
 }
 
-// resolveAlbumJob builds an album job from any supported album link.
-func resolveAlbumJob(link string) (*albumJob, error) {
+// resolveAlbumJob builds an album job from any supported album link and
+// returns the compact callback payload for the delivery buttons.
+func resolveAlbumJob(link string) (*albumJob, string, error) {
 	// Spotify: embed pages serve albums and playlists without authentication.
 	if entityType, entityID, err := downloader.SpotifyEntityID(link); err == nil {
 		if entityType == "track" {
-			return nil, fmt.Errorf("это ссылка на трек — пришли ссылку на альбом или плейлист")
+			return nil, "", fmt.Errorf("это ссылка на трек — пришли ссылку на альбом или плейлист")
 		}
+		callback := "sp" + entityType[:3] + "|" + entityID // spa|<id> / spp|<id>
 		collection, err := downloader.FetchSpotifyEmbedCollection("https://open.spotify.com/embed/" + entityType + "/" + entityID)
 		if err != nil {
-			return nil, fmt.Errorf("spotify: %w", err)
+			return nil, "", fmt.Errorf("spotify: %w", err)
 		}
 		job := &albumJob{
 			AlbumArtist: collection.Artist,
@@ -171,13 +143,96 @@ func resolveAlbumJob(link string) (*albumJob, error) {
 			job.Tracks = append(job.Tracks, track)
 		}
 		if len(job.Tracks) == 0 {
-			return nil, fmt.Errorf("spotify: в %s нет доступных треков", collection.Type)
+			return nil, "", fmt.Errorf("spotify: в %s нет доступных треков", collection.Type)
 		}
-		return job, nil
+		return job, callback, nil
 	}
 
 	// Apple Music: iTunes lookup.
 	if collectionID, ok := downloader.ParseAppleAlbumID(link); ok {
+		tracks, meta, err := downloader.ITunesAlbumTracks(collectionID)
+		if err != nil {
+			return nil, "", fmt.Errorf("apple music: %w", err)
+		}
+		job := &albumJob{
+			AlbumArtist: meta.Artist,
+			AlbumTitle:  meta.Title,
+			CoverURL:    meta.CoverURL,
+			Source:      "Apple Music",
+		}
+		for _, t := range tracks {
+			job.Tracks = append(job.Tracks, albumTrack{Artist: t.Artist, Title: t.Title, DurationSec: t.DurationSec})
+		}
+		return job, "ap|" + strconv.FormatInt(collectionID, 10), nil
+	}
+
+	// Deezer: public album API.
+	if albumID, ok := downloader.ParseDeezerAlbumID(link); ok {
+		tracks, albumTitle, artist, err := downloader.DeezerAlbumTracks(albumID)
+		if err != nil {
+			return nil, "", fmt.Errorf("deezer: %w", err)
+		}
+		job := &albumJob{
+			AlbumArtist: artist,
+			AlbumTitle:  albumTitle,
+			Source:      "Deezer",
+		}
+		for _, t := range tracks {
+			job.Tracks = append(job.Tracks, albumTrack{Artist: t.Artist, Title: t.Title, DurationSec: t.DurationSec})
+		}
+		return job, "dz|" + albumID, nil
+	}
+
+	return nil, "", fmt.Errorf("не распознал ссылку на альбом — поддерживаются Spotify, Apple Music и Deezer")
+}
+
+// resolveAlbumJobForSource re-resolves a track list from the compact source
+// payload embedded in the delivery buttons: "spa|<id>" (Spotify album),
+// "spp|<id>" (Spotify playlist), "ap|<collectionId>" (Apple Music),
+// "dz|<albumId>" (Deezer).
+func resolveAlbumJobForSource(callback string) (*albumJob, error) {
+	srcParts := strings.SplitN(callback, "|", 2)
+	if len(srcParts) != 2 || srcParts[1] == "" {
+		return nil, fmt.Errorf("некорректный источник альбома")
+	}
+	src, id := srcParts[0], srcParts[1]
+
+	switch src {
+	case "spa", "spp":
+		embedType := "album"
+		if src == "spp" {
+			embedType = "playlist"
+		}
+		collection, err := downloader.FetchSpotifyEmbedCollection(
+			"https://open.spotify.com/embed/" + embedType + "/" + id)
+		if err != nil {
+			return nil, fmt.Errorf("spotify: %w", err)
+		}
+		job := &albumJob{
+			AlbumArtist: collection.Artist,
+			AlbumTitle:  collection.Name,
+			CoverURL:    collection.CoverURL,
+			Source:      "Spotify " + collection.Type,
+		}
+		for _, t := range collection.Tracks {
+			if !t.Playable {
+				continue
+			}
+			track := albumTrack{Artist: t.Artist, Title: t.Title}
+			if t.DurationMs > 0 {
+				track.DurationSec = int(t.DurationMs / 1000)
+			}
+			job.Tracks = append(job.Tracks, track)
+		}
+		if len(job.Tracks) == 0 {
+			return nil, fmt.Errorf("spotify: в %s нет доступных треков", collection.Type)
+		}
+		return albumJobFromTracks(job.AlbumArtist, job.AlbumTitle, job.CoverURL, job.Source, job.Tracks), nil
+	case "ap":
+		collectionID, parseErr := strconv.ParseInt(id, 10, 64)
+		if parseErr != nil {
+			return nil, fmt.Errorf("apple music: неверный id альбома")
+		}
 		tracks, meta, err := downloader.ITunesAlbumTracks(collectionID)
 		if err != nil {
 			return nil, fmt.Errorf("apple music: %w", err)
@@ -192,17 +247,14 @@ func resolveAlbumJob(link string) (*albumJob, error) {
 			job.Tracks = append(job.Tracks, albumTrack{Artist: t.Artist, Title: t.Title, DurationSec: t.DurationSec})
 		}
 		return job, nil
-	}
-
-	// Deezer: public album API.
-	if albumID, ok := downloader.ParseDeezerAlbumID(link); ok {
-		tracks, artist, err := downloader.DeezerAlbumTracks(albumID)
+	case "dz":
+		tracks, albumTitle, artist, err := downloader.DeezerAlbumTracks(id)
 		if err != nil {
 			return nil, fmt.Errorf("deezer: %w", err)
 		}
 		job := &albumJob{
 			AlbumArtist: artist,
-			AlbumTitle:  "Deezer альбом " + albumID,
+			AlbumTitle:  albumTitle,
 			Source:      "Deezer",
 		}
 		for _, t := range tracks {
@@ -210,8 +262,7 @@ func resolveAlbumJob(link string) (*albumJob, error) {
 		}
 		return job, nil
 	}
-
-	return nil, fmt.Errorf("не распознал ссылку на альбом — поддерживаются Spotify, Apple Music и Deezer")
+	return nil, fmt.Errorf("неизвестный источник альбома %q", src)
 }
 
 // handleAlbumSearchCommand implements /album <query> via the iTunes catalog.
@@ -267,12 +318,12 @@ func handleAlbumGoCallback(c telebot.Context, b *telebot.Bot, idStr string) erro
 
 	var job *albumJob
 	if strings.HasPrefix(idStr, "dz:") {
-		tracks, artist, err := downloader.DeezerAlbumTracks(strings.TrimPrefix(idStr, "dz:"))
+		tracks, albumTitle, artist, err := downloader.DeezerAlbumTracks(strings.TrimPrefix(idStr, "dz:"))
 		if err != nil {
 			_, _ = b.Edit(c.Message(), "❌ "+err.Error())
 			return err
 		}
-		job = &albumJob{AlbumArtist: artist, AlbumTitle: "Deezer альбом", Source: "Deezer"}
+		job = &albumJob{AlbumArtist: artist, AlbumTitle: albumTitle, Source: "Deezer"}
 		for _, t := range tracks {
 			job.Tracks = append(job.Tracks, albumTrack{Artist: t.Artist, Title: t.Title, DurationSec: t.DurationSec})
 		}
@@ -299,7 +350,7 @@ func handleAlbumGoCallback(c telebot.Context, b *telebot.Bot, idStr string) erro
 	if job.AlbumTitle == "" {
 		job.AlbumTitle = "Без названия"
 	}
-	return sendAlbumConfirm(c, b, job)
+	return sendAlbumConfirm(c, b, job, idStr)
 }
 
 // albumRunning guards against double-tapping a delivery button.
@@ -309,7 +360,7 @@ var (
 )
 
 // handleAlbumDeliveryCallback starts the chosen delivery mode.
-func handleAlbumDeliveryCallback(c telebot.Context, b *telebot.Bot, mode string) error {
+func handleAlbumDeliveryCallback(c telebot.Context, b *telebot.Bot, mode, rest string) error {
 	albumRunningMu.Lock()
 	if albumRunning[c.Chat().ID] {
 		albumRunningMu.Unlock()
@@ -323,9 +374,9 @@ func handleAlbumDeliveryCallback(c telebot.Context, b *telebot.Bot, mode string)
 		albumRunningMu.Unlock()
 	}()
 
-	job, ok := getAlbumJob(c.Chat().ID)
-	if !ok {
-		return c.Respond(&telebot.CallbackResponse{Text: "Задание устарело — пришли ссылку на альбом заново."})
+	job, jobErr := resolveAlbumJobForSource(rest)
+	if jobErr != nil {
+		return c.Respond(&telebot.CallbackResponse{Text: "ℹ️ " + jobErr.Error()})
 	}
 	_ = c.Respond(&telebot.CallbackResponse{Text: "Starting album download..."})
 

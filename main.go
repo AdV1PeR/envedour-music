@@ -152,9 +152,9 @@ func main() {
 		case "albgo":
 			return handleAlbumGoCallback(c, b, id)
 		case "albzip":
-			return handleAlbumDeliveryCallback(c, b, "zip")
+			return handleAlbumDeliveryCallback(c, b, "zip", rest)
 		case "albseq":
-			return handleAlbumDeliveryCallback(c, b, "seq")
+			return handleAlbumDeliveryCallback(c, b, "seq", rest)
 		default:
 			log.Printf("Unknown callback action: %s", action)
 		}
