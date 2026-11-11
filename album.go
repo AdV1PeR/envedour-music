@@ -350,7 +350,13 @@ func handleAlbumGoCallback(c telebot.Context, b *telebot.Bot, idStr string) erro
 	if job.AlbumTitle == "" {
 		job.AlbumTitle = "Без названия"
 	}
-	return sendAlbumConfirm(c, b, job, idStr)
+	// Delivery payload: "ap|<collectionId>" for iTunes albums, "dz|<id>" for
+	// Deezer (the albgo callback uses "dz:<id>" with a colon).
+	callback := "ap|" + idStr
+	if strings.HasPrefix(idStr, "dz:") {
+		callback = "dz|" + strings.TrimPrefix(idStr, "dz:")
+	}
+	return sendAlbumConfirm(c, b, job, callback)
 }
 
 // albumRunning guards against double-tapping a delivery button.
