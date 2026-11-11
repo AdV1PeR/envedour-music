@@ -16,28 +16,35 @@ type DeezerAlbumTrack struct {
 	DurationSec int
 }
 
+// DeezerAlbumMeta carries the album-level fields.
+type DeezerAlbumMeta struct {
+	Title    string
+	Artist   string
+	CoverURL string
+}
+
 // DeezerAlbumTracks fetches the track list of a Deezer album through the
-// public (keyless) API. Returns the tracks plus the album title and
-// album-level artist name.
-func DeezerAlbumTracks(albumID string) ([]DeezerAlbumTrack, string, string, error) {
+// public (keyless) API.
+func DeezerAlbumTracks(albumID string) ([]DeezerAlbumTrack, DeezerAlbumMeta, error) {
 	albumID = strings.TrimSpace(albumID)
 	if _, err := strconv.ParseInt(albumID, 10, 64); err != nil || albumID == "" {
-		return nil, "", "", fmt.Errorf("not a deezer album id: %q", albumID)
+		return nil, DeezerAlbumMeta{}, fmt.Errorf("not a deezer album id: %q", albumID)
 	}
 
 	client := &http.Client{Timeout: 20 * time.Second}
 	resp, err := client.Get("https://api.deezer.com/album/" + albumID)
 	if err != nil {
-		return nil, "", "", fmt.Errorf("deezer request failed: %w", err)
+		return nil, DeezerAlbumMeta{}, fmt.Errorf("deezer request failed: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, "", "", fmt.Errorf("deezer returned status %d", resp.StatusCode)
+		return nil, DeezerAlbumMeta{}, fmt.Errorf("deezer returned status %d", resp.StatusCode)
 	}
 
 	var payload struct {
-		Title  string `json:"title"`
-		Artist struct {
+		Title    string `json:"title"`
+		CoverBig string `json:"cover_big"`
+		Artist   struct {
 			Name string `json:"name"`
 		} `json:"artist"`
 		Error *struct {
@@ -54,10 +61,10 @@ func DeezerAlbumTracks(albumID string) ([]DeezerAlbumTrack, string, string, erro
 		} `json:"tracks"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return nil, "", "", err
+		return nil, DeezerAlbumMeta{}, err
 	}
 	if payload.Error != nil && payload.Error.Message != "" {
-		return nil, "", "", fmt.Errorf("deezer: %s", payload.Error.Message)
+		return nil, DeezerAlbumMeta{}, fmt.Errorf("deezer: %s", payload.Error.Message)
 	}
 
 	artist := strings.TrimSpace(payload.Artist.Name)
@@ -74,9 +81,14 @@ func DeezerAlbumTracks(albumID string) ([]DeezerAlbumTrack, string, string, erro
 		})
 	}
 	if len(tracks) == 0 {
-		return nil, "", "", fmt.Errorf("deezer album %s has no tracks", albumID)
+		return nil, DeezerAlbumMeta{}, fmt.Errorf("deezer album %s has no tracks", albumID)
 	}
-	return tracks, strings.TrimSpace(payload.Title), artist, nil
+	meta := DeezerAlbumMeta{
+		Title:    strings.TrimSpace(payload.Title),
+		Artist:   artist,
+		CoverURL: strings.TrimSpace(payload.CoverBig),
+	}
+	return tracks, meta, nil
 }
 
 // ParseDeezerAlbumID extracts the album id from a deezer.com link.

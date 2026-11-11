@@ -87,7 +87,7 @@ func FetchSpotifyEmbedCollection(spotifyURL string) (*SpotifyEmbedCollection, er
 		Name:        strings.TrimSpace(entity.Name),
 		Artist:      strings.TrimSpace(entity.Subtitle),
 		ReleaseDate: strings.TrimSpace(entity.ReleaseDate),
-		CoverURL:    strings.TrimSpace(entity.CoverArt.URL),
+		CoverURL:    largestEmbedCover(entity.VisualIdentity.Image),
 	}
 	for _, t := range entity.TrackList {
 		durationMs, _ := jsonNumberToInt64(json.RawMessage(t.Duration))
@@ -116,9 +116,12 @@ type spotifyEmbedNextData struct {
 						Subtitle          string `json:"subtitle"`
 						ReleaseDate       string `json:"releaseDate"`
 						PlayabilityReason string `json:"playabilityReason"`
-						CoverArt          struct {
-							URL string `json:"url"`
-						} `json:"coverArt"`
+						VisualIdentity    struct {
+							Image []struct {
+								URL      string `json:"url"`
+								MaxWidth int    `json:"maxWidth"`
+							} `json:"image"`
+						} `json:"visualIdentity"`
 						TrackList []struct {
 							Title             string          `json:"title"`
 							Subtitle          string          `json:"subtitle"`
@@ -151,4 +154,22 @@ func urlEscapeHint(s string) string {
 		s = s[:80]
 	}
 	return s
+}
+
+// largestEmbedCover picks the biggest image from a Spotify embed
+// visualIdentity list.
+func largestEmbedCover(images []struct {
+	URL      string `json:"url"`
+	MaxWidth int    `json:"maxWidth"`
+}) string {
+	best, bestWidth := "", -1
+	for _, img := range images {
+		if img.URL == "" {
+			continue
+		}
+		if img.MaxWidth > bestWidth {
+			best, bestWidth = img.URL, img.MaxWidth
+		}
+	}
+	return best
 }

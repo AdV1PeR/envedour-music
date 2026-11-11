@@ -138,7 +138,8 @@ func ITunesAlbumTracks(collectionID int64) ([]ITunesAlbumTrack, ITunesAlbumMeta,
 		if i == 0 {
 			meta.Artist = strings.TrimSpace(r.ArtistName)
 			meta.Title = strings.TrimSpace(r.TrackName)
-			meta.CoverURL = strings.TrimSpace(r.ArtworkURL)
+			// Upgrade the 100x100 artwork the API returns by default.
+			meta.CoverURL = strings.ReplaceAll(strings.TrimSpace(r.ArtworkURL), "100x100", "1000x1000")
 		}
 		if r.WrapperType != "song" || strings.TrimSpace(r.TrackName) == "" {
 			continue

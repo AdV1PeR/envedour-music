@@ -168,13 +168,14 @@ func resolveAlbumJob(link string) (*albumJob, string, error) {
 
 	// Deezer: public album API.
 	if albumID, ok := downloader.ParseDeezerAlbumID(link); ok {
-		tracks, albumTitle, artist, err := downloader.DeezerAlbumTracks(albumID)
+		tracks, deezerMeta, err := downloader.DeezerAlbumTracks(albumID)
 		if err != nil {
 			return nil, "", fmt.Errorf("deezer: %w", err)
 		}
 		job := &albumJob{
-			AlbumArtist: artist,
-			AlbumTitle:  albumTitle,
+			AlbumArtist: deezerMeta.Artist,
+			AlbumTitle:  deezerMeta.Title,
+			CoverURL:    deezerMeta.CoverURL,
 			Source:      "Deezer",
 		}
 		for _, t := range tracks {
@@ -248,13 +249,14 @@ func resolveAlbumJobForSource(callback string) (*albumJob, error) {
 		}
 		return job, nil
 	case "dz":
-		tracks, albumTitle, artist, err := downloader.DeezerAlbumTracks(id)
+		tracks, deezerMeta, err := downloader.DeezerAlbumTracks(id)
 		if err != nil {
 			return nil, fmt.Errorf("deezer: %w", err)
 		}
 		job := &albumJob{
-			AlbumArtist: artist,
-			AlbumTitle:  albumTitle,
+			AlbumArtist: deezerMeta.Artist,
+			AlbumTitle:  deezerMeta.Title,
+			CoverURL:    deezerMeta.CoverURL,
 			Source:      "Deezer",
 		}
 		for _, t := range tracks {
@@ -318,12 +320,12 @@ func handleAlbumGoCallback(c telebot.Context, b *telebot.Bot, idStr string) erro
 
 	var job *albumJob
 	if strings.HasPrefix(idStr, "dz:") {
-		tracks, albumTitle, artist, err := downloader.DeezerAlbumTracks(strings.TrimPrefix(idStr, "dz:"))
+		tracks, deezerMeta, err := downloader.DeezerAlbumTracks(strings.TrimPrefix(idStr, "dz:"))
 		if err != nil {
 			_, _ = b.Edit(c.Message(), "❌ "+err.Error())
 			return err
 		}
-		job = &albumJob{AlbumArtist: artist, AlbumTitle: albumTitle, Source: "Deezer"}
+		job = &albumJob{AlbumArtist: deezerMeta.Artist, AlbumTitle: deezerMeta.Title, CoverURL: deezerMeta.CoverURL, Source: "Deezer"}
 		for _, t := range tracks {
 			job.Tracks = append(job.Tracks, albumTrack{Artist: t.Artist, Title: t.Title, DurationSec: t.DurationSec})
 		}
