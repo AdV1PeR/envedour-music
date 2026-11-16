@@ -95,8 +95,11 @@ func handleInlineQuery(c telebot.Context, b *telebot.Bot) error {
 		}
 	}
 
+	log.Printf("inline query %q from %d", query, iq.Sender.ID)
+
 	tracks, searchErr := universalSearch(spotifyClient, query)
 	if searchErr != nil || len(tracks) == 0 {
+		log.Printf("inline: no results (%v)", searchErr)
 		return hint("🎧 Ничего не нашлось по «" + query + "» — попробуй /yt <запрос> в чате с ботом.")
 	}
 	setInlineResults(query, tracks)
@@ -110,11 +113,17 @@ func handleInlineQuery(c telebot.Context, b *telebot.Bot) error {
 		results = append(results, buildInlineArticle(i, tracks[i]))
 	}
 
-	return c.Answer(&telebot.QueryResponse{
+	answerErr := c.Answer(&telebot.QueryResponse{
 		Results:    results,
 		CacheTime:  300,
 		IsPersonal: true,
 	})
+	if answerErr != nil {
+		log.Printf("inline answer failed: %v", answerErr)
+	} else {
+		log.Printf("inline: answered with %d results", limit)
+	}
+	return answerErr
 }
 
 // buildInlineArticle renders one foundTrack as an inline article whose text
@@ -169,6 +178,7 @@ func handleInlineChosen(c telebot.Context, b *telebot.Bot) error {
 		return nil
 	}
 	track := tracks[idx]
+	log.Printf("inline chosen: idx %d of %q by %d", idx, ir.Query, ir.Sender.ID)
 
 	inlineID := ir // implements telebot.Editable via inline_message_id
 	setInlineStatus := func(text string) {

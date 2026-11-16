@@ -147,6 +147,13 @@ SLSKD_DOWNLOADS_DIR=~/slskd-downloads
 For faster transfers, forward TCP 50300 on the router to the host (passive
 mode works without it, but many peers throttle passive clients).
 
+### Inline mode
+
+Enable inline mode once via @BotFather (`/setinline`, placeholder
+"поиск музыки…") — then typing `@<botusername> <query>` in **any** chat
+shows search candidates with covers; picking one downloads the track and
+posts the audio right into that chat.
+
 ### Local Telegram Bot API
 
 To deliver files larger than 50 MB, run a local `telegram-bot-api` server:
