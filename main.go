@@ -860,6 +860,78 @@ func newTempDir() (string, error) {
 	return os.MkdirTemp(tmpBase, "envedour-music-*")
 }
 
+// ---- Telegram file_id cache: lets inline queries deliver instantly ----
+
+type audioCacheEntry struct {
+	FileID      string `json:"file_id"`
+	Title       string `json:"title"`
+	Performer   string `json:"performer"`
+	DurationSec int    `json:"duration_sec"`
+}
+
+var (
+	audioCache    = make(map[string]audioCacheEntry)
+	audioCacheMu  sync.Mutex
+	audioCacheErr = ""
+)
+
+func audioCachePath() string {
+	base := strings.TrimSpace(os.Getenv("ENVEDOUR_TMPDIR"))
+	if base == "" {
+		base = "/var/tmp"
+	}
+	return filepath.Join(base, "envedour-music-audio-cache.json")
+}
+
+func audioCacheKey(artist, title string) string {
+	return strings.ToLower(normalizeSearchKey(artist)) + "|" + strings.ToLower(normalizeSearchKey(title))
+}
+
+func loadAudioCache() {
+	data, err := os.ReadFile(audioCachePath())
+	if err != nil {
+		return
+	}
+	var entries map[string]audioCacheEntry
+	if err := json.Unmarshal(data, &entries); err != nil {
+		log.Printf("audio cache load failed: %v", err)
+		return
+	}
+	audioCacheMu.Lock()
+	audioCache = entries
+	audioCacheMu.Unlock()
+	log.Printf("audio cache loaded: %d tracks", len(entries))
+}
+
+func saveAudioCache() {
+	data, err := json.MarshalIndent(audioCache, "", " ")
+	if err != nil {
+		return
+	}
+	if err := os.WriteFile(audioCachePath(), data, 0o644); err != nil {
+		log.Printf("audio cache save failed: %v", err)
+	}
+}
+
+func cachedAudioFileID(artist, title string) (audioCacheEntry, bool) {
+	audioCacheMu.Lock()
+	defer audioCacheMu.Unlock()
+	entry, ok := audioCache[audioCacheKey(artist, title)]
+	return entry, ok
+}
+
+func cacheAudioFileID(artist, title, fileID string, durationSec int) {
+	if fileID == "" {
+		return
+	}
+	audioCacheMu.Lock()
+	audioCache[audioCacheKey(artist, title)] = audioCacheEntry{
+		FileID: fileID, Title: title, Performer: artist, DurationSec: durationSec,
+	}
+	audioCacheMu.Unlock()
+	saveAudioCache()
+}
+
 // uploadAudio sends the finished file to Telegram with all metadata and the
 // cover thumbnail, falling back to MP3 320 kbps when the upload is rejected.
 func uploadAudio(c telebot.Context, b *telebot.Bot, statusMsg *telebot.Message, audioPath, fileName, artist, title, coverPath string) error {
@@ -897,7 +969,10 @@ func uploadAudio(c telebot.Context, b *telebot.Bot, statusMsg *telebot.Message, 
 		}
 	}
 
-	if err := c.Send(audio); err != nil {
+	// Bot.Send (not Context.Send) so we can read the delivered audio's
+	// file_id and cache it for instant inline delivery later.
+	sent, sendErr := b.Send(c.Chat(), audio)
+	if sendErr != nil {
 		// Telegram may reject FLAC as an audio file or refuse oversized uploads.
 		// In either case, try converting to MP3 320 kbps so the user still
 		// receives the track. Explain the --local Bot API requirement when the
@@ -916,10 +991,14 @@ func uploadAudio(c telebot.Context, b *telebot.Bot, statusMsg *telebot.Message, 
 					MIME:      "audio/mpeg",
 				}
 				mp3Audio.Thumbnail = audio.Thumbnail
-				if mp3Err := c.Send(mp3Audio); mp3Err == nil {
-					return b.Delete(statusMsg)
+				mp3SentMsg, mp3SentErr := b.Send(c.Chat(), mp3Audio)
+				if mp3SentErr != nil {
+					log.Printf("MP3 fallback upload failed: %v", mp3SentErr)
 				} else {
-					log.Printf("MP3 fallback upload failed: %v", mp3Err)
+					if mp3SentMsg != nil && mp3SentMsg.Audio != nil && mp3SentMsg.Audio.File.FileID != "" {
+						cacheAudioFileID(artist, title, mp3SentMsg.Audio.File.FileID, audioDuration)
+					}
+					return b.Delete(statusMsg)
 				}
 			} else {
 				log.Printf("MP3 conversion failed: %v", convertErr)
@@ -935,7 +1014,12 @@ func uploadAudio(c telebot.Context, b *telebot.Bot, statusMsg *telebot.Message, 
 		return err
 	}
 
-	return nil
+	// Cache the delivered audio's file_id: inline queries can then deliver
+	// this track instantly into any chat.
+	if sent != nil && sent.Audio != nil && sent.Audio.File.FileID != "" {
+		cacheAudioFileID(artist, title, sent.Audio.File.FileID, audioDuration)
+	}
+	return b.Delete(statusMsg)
 }
 
 // ---- Links from other streaming services ----

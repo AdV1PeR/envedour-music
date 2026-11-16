@@ -95,35 +95,93 @@ func handleInlineQuery(c telebot.Context, b *telebot.Bot) error {
 		}
 	}
 
-	log.Printf("inline query %q from %d", query, iq.Sender.ID)
+	log.Printf("inline query %q from %d (offset %q)", query, iq.Sender.ID, iq.Offset)
 
-	tracks, searchErr := universalSearch(spotifyClient, query)
-	if searchErr != nil || len(tracks) == 0 {
-		log.Printf("inline: no results (%v)", searchErr)
-		return hint("🎧 Ничего не нашлось по «" + query + "» — попробуй /yt <запрос> в чате с ботом.")
+	if iq.Offset == "more" {
+		return answerInlineMore(c, b, query)
 	}
-	setInlineResults(query, tracks)
+
+	// Stage 1: Spotify catalog rows — fast enough to answer within the
+	// inline timeout. The slow YouTube/SoundCloud flat search waits behind
+	// the "show more" offset (answerInlineMore).
+	spotifyRows, searchErr := spotifyClient.Search(query, 0)
+	if searchErr != nil {
+		log.Printf("inline: spotify search failed: %v", searchErr)
+		return hint("🔎 Spotify не ответил — попробуй ещё раз через пару секунд.")
+	}
 
 	var results telebot.Results
-	limit := len(tracks)
-	if limit > inlineRowLimit {
-		limit = inlineRowLimit
+	spotifyCount := 0
+	for i, r := range spotifyRows {
+		track := foundTrack{
+			Kind: "spotify", Platform: "spotify", ID: r.ID,
+			Artist: r.Artists, Title: r.Name, Duration: r.Duration, CoverURL: r.CoverURL,
+		}
+		results = append(results, buildInlineArticle(i, track))
+		spotifyCount++
+		if spotifyCount >= 10 {
+			break
+		}
 	}
-	for i := 0; i < limit; i++ {
-		results = append(results, buildInlineArticle(i, tracks[i]))
-	}
+	results = append(results, inlineMoreArticle(query))
 
 	answerErr := c.Answer(&telebot.QueryResponse{
 		Results:    results,
 		CacheTime:  300,
 		IsPersonal: true,
+		NextOffset: "more",
 	})
 	if answerErr != nil {
 		log.Printf("inline answer failed: %v", answerErr)
 	} else {
-		log.Printf("inline: answered with %d results", limit)
+		log.Printf("inline: answered with %d spotify rows", spotifyCount)
 	}
 	return answerErr
+}
+
+// answerInlineMore serves the second inline page: YouTube and SoundCloud
+// flat-search rows. The flat search results are cached, so an explicit
+// "more" request is usually instant.
+func answerInlineMore(c telebot.Context, b *telebot.Bot, query string) error {
+	cands, err := downloader.NewYouTubeDownloaderFromEnv().SearchAllPlatforms(query, 6)
+	if err != nil || len(cands) == 0 {
+		text := fmt.Sprintf("🎧 YouTube и SoundCloud ничего не дали по %q.", query)
+		if err != nil {
+			text += " (" + err.Error() + ")"
+		}
+		return c.Answer(&telebot.QueryResponse{
+			Results:    telebot.Results{inlineHintArticle(query, text)},
+			CacheTime:  30,
+			IsPersonal: true,
+		})
+	}
+
+	var results telebot.Results
+	limit := len(cands)
+	if limit > 8 {
+		limit = 8
+	}
+	for i := 0; i < limit; i++ {
+		cand := cands[i]
+		durationLabel := ""
+		if cand.DurationSec > 0 {
+			durationLabel = fmt.Sprintf(" · %d:%02d", cand.DurationSec/60, cand.DurationSec%60)
+		}
+		article := &telebot.ArticleResult{
+			Title:       fmt.Sprintf("[%s] %s", downloader.PlatformTag(cand.Platform), truncateRunes(cand.Title, 48)),
+			Description: fmt.Sprintf("скачать MP3 320%s", durationLabel),
+			Text: fmt.Sprintf("⏳ Загружаю: %s\nИщу в Soulseek и на YouTube, это займёт до пары минут…",
+				cand.Title),
+		}
+		article.ID = "yt-" + cand.ID
+		results = append(results, article)
+	}
+
+	return c.Answer(&telebot.QueryResponse{
+		Results:    results,
+		CacheTime:  120,
+		IsPersonal: true,
+	})
 }
 
 // buildInlineArticle renders one foundTrack as an inline article whose text
@@ -169,16 +227,27 @@ func handleInlineChosen(c telebot.Context, b *telebot.Bot) error {
 		return nil // silent: the placeholder stays a hint
 	}
 
-	tracks, ok := getInlineResults(ir.Query)
-	if !ok {
-		return nil // old query: the placeholder text is already informative
+	log.Printf("inline chosen: result %q (query %q) by %d", ir.ResultID, ir.Query, ir.Sender.ID)
+
+	// "yt-<videoID>" rows (the more-page) carry the direct platform link;
+	// numeric rows index the stored universal-search results.
+	var track foundTrack
+	if videoID, isYT := strings.CutPrefix(ir.ResultID, "yt-"); isYT {
+		track = foundTrack{
+			Kind: "direct", Platform: "youtube", ID: videoID,
+			Title: ir.Query, URL: "https://www.youtube.com/watch?v=" + videoID,
+		}
+	} else {
+		idx, err := strconv.Atoi(ir.ResultID)
+		if err != nil {
+			return nil
+		}
+		tracks, ok := getInlineResults(ir.Query)
+		if !ok || idx < 0 || idx >= len(tracks) {
+			return nil
+		}
+		track = tracks[idx]
 	}
-	idx, err := strconv.Atoi(ir.ResultID)
-	if err != nil || idx < 0 || idx >= len(tracks) {
-		return nil
-	}
-	track := tracks[idx]
-	log.Printf("inline chosen: idx %d of %q by %d", idx, ir.Query, ir.Sender.ID)
 
 	inlineID := ir // implements telebot.Editable via inline_message_id
 	setInlineStatus := func(text string) {
@@ -253,11 +322,26 @@ func handleInlineChosen(c telebot.Context, b *telebot.Bot) error {
 		if _, editErr := b.Edit(inlineID, audio); editErr != nil {
 			log.Printf("inline audio edit failed: %v; sending to PM instead", editErr)
 			setInlineStatus("⚠️ Не смог вставить сюда — отправил в личку.")
-			if _, pmErr := b.Send(telebot.ChatID(ir.Sender.ID), audio); pmErr != nil {
+			if pmMsg, pmErr := b.Send(telebot.ChatID(ir.Sender.ID), audio); pmErr == nil &&
+				pmMsg != nil && pmMsg.Audio != nil && track.Kind == "spotify" {
+				cacheAudioFileID(track.Artist, track.Title, pmMsg.Audio.File.FileID, duration)
+			} else if pmErr != nil {
 				log.Printf("inline PM fallback failed: %v", pmErr)
 			}
 		}
 	}()
 
 	return nil
+}
+
+// inlineMoreArticle is the "show me the fallback sources" row appended to
+// the first inline page.
+func inlineMoreArticle(query string) telebot.Result {
+	article := &telebot.ArticleResult{
+		Title:       "🎧 Ещё варианты: YouTube и SoundCloud",
+		Description: "нажми, чтобы загрузить их список",
+		Text:        "Ищу на YouTube и SoundCloud…",
+	}
+	article.ID = "more-" + strconv.Itoa(len(query))
+	return article
 }
