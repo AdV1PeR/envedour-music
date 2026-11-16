@@ -25,6 +25,8 @@ import (
 	"gopkg.in/telebot.v3"
 )
 
+var spotifyClient = spotify.NewSpotifyClient()
+
 func main() {
 	// Load .env file if it exists
 	_ = godotenv.Load()
@@ -52,8 +54,6 @@ func main() {
 		log.Fatal(err)
 	}
 
-	spotifyClient := spotify.NewSpotifyClient()
-
 	b.Handle("/start", guarded(func(c telebot.Context) error {
 		return c.Send("Привет! Пришли ссылку на трек или альбом (Spotify, Apple Music, Deezer, YouTube, SoundCloud, Яндекс Музыка и др.) или просто напиши название — поищу везде.\n\n/help — все команды.")
 	}))
@@ -76,6 +76,14 @@ func main() {
 	// /help — full command reference.
 	b.Handle("/help", guarded(func(c telebot.Context) error {
 		return c.Send(helpText)
+	}))
+
+	// Inline mode: @SpotiFlac_Down_Bot <query> in any chat.
+	b.Handle(telebot.OnQuery, guarded(func(c telebot.Context) error {
+		return handleInlineQuery(c, b)
+	}))
+	b.Handle(telebot.OnInlineResult, guarded(func(c telebot.Context) error {
+		return handleInlineChosen(c, b)
 	}))
 
 	// /yt <query> — platform search without any Spotify track involved.
@@ -233,6 +241,7 @@ type foundTrack struct {
 	DurationSec int
 	Duration    string // pre-formatted, Spotify rows only
 	URL         string
+	CoverURL    string
 }
 
 const (
@@ -381,6 +390,7 @@ func mergeFoundTracks(queryTokens []string, spotifyRows []spotify.SearchResult, 
 		track := foundTrack{
 			Kind: "spotify", Platform: "spotify", ID: r.ID,
 			Artist: r.Artists, Title: r.Name, Duration: r.Duration,
+			CoverURL: r.CoverURL,
 		}
 		key := "spotify|" + strings.ToLower(r.ID)
 		if seen[key] {
@@ -451,6 +461,7 @@ const helpText = `/help — эта справка
 
 Команды:
 /find <запрос> — универсальный поиск: Spotify + YouTube + SoundCloud одним списком
+Инлайн: @SpotiFlac_Down_Bot <запрос> в любом чате — поиск и скачивание прямо туда
 /yt <запрос> — поиск только по YouTube и SoundCloud (для треков, удалённых из стримингов)
 /album <запрос> — найти альбом и скачать его целиком
 
@@ -480,13 +491,13 @@ var allowedUserIDs = func() map[int64]bool {
 // acquireDownloadSlot takes one of the pipeline slots, showing a live queue
 // wait (elapsed seconds) on the status message while both slots are busy.
 // The returned release func must be called when the pipeline finishes.
-func acquireDownloadSlot(b *telebot.Bot, statusMsg *telebot.Message, busyText string) (release func()) {
+func acquireDownloadSlot(b *telebot.Bot, status telebot.Editable, busyText string) (release func()) {
 	select {
 	case dlSem <- struct{}{}:
 		return func() { <-dlSem }
 	default:
 	}
-	_, _ = b.Edit(statusMsg, busyText+"\n⏳ Все конвейеры заняты — жду очереди...", &telebot.ReplyMarkup{})
+	_, _ = b.Edit(status, busyText+"\n⏳ Все конвейеры заняты — жду очереди...", &telebot.ReplyMarkup{})
 
 	done := make(chan struct{})
 	go func() {
@@ -503,7 +514,7 @@ func acquireDownloadSlot(b *telebot.Bot, statusMsg *telebot.Message, busyText st
 			return func() { <-dlSem }
 		case <-ticker.C:
 			waited += 5
-			_, _ = b.Edit(statusMsg, fmt.Sprintf("%s\n⏳ Жду очереди: %d сек...", busyText, waited), &telebot.ReplyMarkup{})
+			_, _ = b.Edit(status, fmt.Sprintf("%s\n⏳ Жду очереди: %d сек...", busyText, waited), &telebot.ReplyMarkup{})
 		}
 	}
 }
@@ -802,8 +813,8 @@ func downloadAndSend(c telebot.Context, b *telebot.Bot, spotifyClient *spotify.S
 
 // downloadTrackPhase runs the source chain and tags the result while holding
 // a pipeline slot.
-func downloadTrackPhase(c telebot.Context, b *telebot.Bot, statusMsg *telebot.Message, req trackRequest, tmpDir, artist, title, coverURL string) (audioPath, coverPath string, err error) {
-	release := acquireDownloadSlot(b, statusMsg, fmt.Sprintf("🎵 Found: %s - %s", artist, title))
+func downloadTrackPhase(c telebot.Context, b *telebot.Bot, status telebot.Editable, req trackRequest, tmpDir, artist, title, coverURL string) (audioPath, coverPath string, err error) {
+	release := acquireDownloadSlot(b, status, fmt.Sprintf("🎵 Found: %s - %s", artist, title))
 	defer release()
 
 	baseName := sanitizeFilename(fmt.Sprintf("%s - %s", artist, title))
@@ -815,9 +826,9 @@ func downloadTrackPhase(c telebot.Context, b *telebot.Bot, statusMsg *telebot.Me
 	}
 
 	// Sources, in order: Soulseek (lossless), then YouTube (MP3 320).
-	_, _ = b.Edit(statusMsg, "⬇️ Searching for a download source...")
+	_, _ = b.Edit(status, "⬇️ Searching for a download source...")
 	audioPath, err = downloadFromChain(req, filepath.Join(tmpDir, baseName), func(text string) {
-		_, _ = b.Edit(statusMsg, text)
+		_, _ = b.Edit(status, text)
 	})
 	if err != nil {
 		return "", "", err
@@ -1028,10 +1039,10 @@ func downloadYouTubeVideo(c telebot.Context, b *telebot.Bot, statusMsg *telebot.
 }
 
 // downloadYouTubePhase holds the pipeline slot for the extraction and tagging.
-func downloadYouTubePhase(b *telebot.Bot, statusMsg *telebot.Message, link, artist, title, fallbackArtist, fallbackTitle string) (mp3Path, thumbPath, fileArtist, fileTitle, fileName, tmpDir string, err error) {
+func downloadYouTubePhase(b *telebot.Bot, status telebot.Editable, link, artist, title, fallbackArtist, fallbackTitle string) (mp3Path, thumbPath, fileArtist, fileTitle, fileName, tmpDir string, err error) {
 	yt := downloader.NewYouTubeDownloaderFromEnv()
 
-	release := acquireDownloadSlot(b, statusMsg, "⬇️ Downloading from YouTube...")
+	release := acquireDownloadSlot(b, status, "⬇️ Downloading from YouTube...")
 	defer release()
 
 	tmpDir, err = newTempDir()
