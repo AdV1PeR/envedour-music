@@ -268,3 +268,31 @@ func TestWaitForTransferParsesSlskdFilesKey(t *testing.T) {
 		t.Fatalf("waitForTransfer returned %q, want the downloaded file", got)
 	}
 }
+
+// TestLocateFileAcceptsSlskdCollisionSuffix covers slskd renaming a moved file
+// to "<stem>_<ticks><ext>" when the downloads folder already has that name.
+func TestLocateFileAcceptsSlskdCollisionSuffix(t *testing.T) {
+	dir := t.TempDir()
+	nested := filepath.Join(dir, "VA - 90s Club Hits")
+	if err := os.MkdirAll(nested, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	moved := filepath.Join(nested, "10 - Dr. Alban - It's My Life_639333736010558371.flac")
+	if err := os.WriteFile(moved, []byte("data"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	// Unrelated suffix with a different size must not match.
+	wrong := filepath.Join(nested, "10 - Dr. Alban - It's My Life_639333736010558372.flac")
+	if err := os.WriteFile(wrong, []byte("other-size"), 0o644); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	client := &SoulseekClient{downloadsDir: dir}
+	got, err := client.locateFile("10 - Dr. Alban - It's My Life.flac", 4)
+	if err != nil {
+		t.Fatalf("locateFile: %v", err)
+	}
+	if got != moved {
+		t.Fatalf("locateFile returned %q, want %q", got, moved)
+	}
+}

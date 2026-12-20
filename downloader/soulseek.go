@@ -396,12 +396,17 @@ func (s *SoulseekClient) locateFile(baseName string, expectedSize int64) (string
 		if attempt > 0 {
 			time.Sleep(2 * time.Second)
 		}
-		var found []string
+		var exact, suffixed []string
 		walkErr := filepath.WalkDir(s.downloadsDir, func(path string, d os.DirEntry, err error) error {
 			if err != nil {
 				return nil // unreadable subtree: skip rather than fail the search
 			}
-			if d.IsDir() || d.Name() != baseName {
+			if d.IsDir() {
+				return nil
+			}
+			name := d.Name()
+			isExact := name == baseName
+			if !isExact && !slskdCollisionSuffixMatch(name, baseName) {
 				return nil
 			}
 			if expectedSize > 0 {
@@ -409,12 +414,20 @@ func (s *SoulseekClient) locateFile(baseName string, expectedSize int64) (string
 					return nil
 				}
 			}
-			found = append(found, path)
+			if isExact {
+				exact = append(exact, path)
+			} else {
+				suffixed = append(suffixed, path)
+			}
 			return nil
 		})
 		if walkErr != nil {
 			lastErr = walkErr
 			continue
+		}
+		found := exact
+		if len(found) == 0 {
+			found = suffixed
 		}
 		if len(found) == 0 {
 			lastErr = fmt.Errorf("completed download %q not found in slskd downloads", baseName)
@@ -433,6 +446,32 @@ func (s *SoulseekClient) locateFile(baseName string, expectedSize int64) (string
 		lastErr = fmt.Errorf("completed download %q not found in slskd downloads", baseName)
 	}
 	return "", lastErr
+}
+
+// slskdCollisionSuffixMatch reports whether name is baseName as renamed by
+// slskd when the destination already contains a file with that name. slskd
+// inserts "_<ticks>" before the extension, e.g. "10 - Track.flac" becomes
+// "10 - Track_639333736010558371.flac".
+func slskdCollisionSuffixMatch(name, baseName string) bool {
+	ext := filepath.Ext(baseName)
+	stem := strings.TrimSuffix(baseName, ext)
+	if !strings.HasPrefix(name, stem+"_") {
+		return false
+	}
+	rest := name[len(stem)+1:]
+	if !strings.EqualFold(filepath.Ext(rest), ext) {
+		return false
+	}
+	digits := strings.TrimSuffix(rest, filepath.Ext(rest))
+	if digits == "" {
+		return false
+	}
+	for _, r := range digits {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func newerFile(a, b string) bool {
