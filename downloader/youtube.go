@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -40,25 +41,63 @@ func NewYouTubeDownloaderFromEnv() *YouTubeDownloader {
 // narrows the candidates by duration and title, then only the winner is
 // extracted — YouTube solves a JS challenge for every extraction, which costs
 // 30-60 seconds each on small ARM boards.
+// youtubeCookiesPath returns the configured cookie jar path, or "" when the
+// operator has not supplied one.
+func youtubeCookiesPath() string {
+	return strings.TrimSpace(os.Getenv("YOUTUBE_COOKIES"))
+}
+
+// authErrorMarkers identify yt-dlp failures that a signed-in cookie jar can
+// actually fix. Everything else (network, format) must not trigger a retry.
+var authErrorMarkers = []string{
+	"403",
+	"sign in",
+	"login required",
+	"log in for access",
+	"confirm your age",
+	"age-restricted",
+	"private video",
+	"members-only",
+	"not comfortable for some audiences",
+	"cookies",
+}
+
+func needsCookies(errText string) bool {
+	low := strings.ToLower(errText)
+	for _, marker := range authErrorMarkers {
+		if strings.Contains(low, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 // baseExtractArgs is the common yt-dlp invocation for audio extraction,
-// shared by the search and direct-URL paths so they cannot drift apart —
-// the android player client went missing from one of them once and every
-// direct download went through YouTube's JS challenges (minutes of deno).
-func (y *YouTubeDownloader) baseExtractArgs() []string {
+// shared by the search and direct-URL paths so they cannot drift apart.
+//
+// The default player client list is used, not a pinned one: forcing
+// player_client=android made yt-dlp answer "Requested format is not
+// available" for videos whose bestaudio the default clients serve fine
+// (verified on the Pi with oW0VovnyjPY, BMQX-QyOY6c, o9YyEeHSC4U). The
+// default clients solve the n-challenge via deno, which is installed there.
+//
+// Cookies are opt-in per attempt: a stale cookie jar makes YouTube answer
+// 403 on the media URL while the same video downloads fine anonymously, so
+// the default invocation stays cookie-free and caller retries with cookies
+// only when the failure looks like a sign-in wall (see runAllowCookies).
+func (y *YouTubeDownloader) baseExtractArgs(useCookies bool) []string {
 	args := []string{
 		"--no-playlist",
 		"--no-warnings",
 		"--no-cache-dir",
 		"--no-cookies-from-browser",
-		// Borrowed from the envedour-downloader bot: the android player
-		// client usually avoids YouTube's JS challenges entirely (no deno
-		// run needed), and a disabled cache keeps behaviour predictable in
-		// a sandbox.
-		"--extractor-args", "youtube:player_client=android",
 		"-f", "bestaudio/best",
 		"-x", "--audio-format", "mp3", "--audio-quality", "320K",
 		"--embed-metadata",
 		"--socket-timeout", "15", "--retries", "3",
+	}
+	if useCookies {
+		args = append(args, "--cookies", youtubeCookiesPath())
 	}
 	if ffmpeg := strings.TrimSpace(os.Getenv("FFMPEG_BIN")); ffmpeg != "" {
 		args = append(args, "--ffmpeg-location", filepath.Dir(ffmpeg))
@@ -66,7 +105,7 @@ func (y *YouTubeDownloader) baseExtractArgs() []string {
 	return args
 }
 
-func (y *YouTubeDownloader) Download(artist, title string, durationSec int, outputPath string) error {
+func (y *YouTubeDownloader) Download(ctx context.Context, artist, title string, durationSec int, outputPath string) error {
 	if _, err := os.Stat(y.binPath); err != nil {
 		if _, lookErr := exec.LookPath(y.binPath); lookErr != nil {
 			return fmt.Errorf("yt-dlp binary %q not found: %w", y.binPath, lookErr)
@@ -78,7 +117,7 @@ func (y *YouTubeDownloader) Download(artist, title string, durationSec int, outp
 		return fmt.Errorf("empty artist and title")
 	}
 
-	candidates, err := y.SearchAllPlatforms(query, 6)
+	candidates, err := y.SearchAllPlatforms(ctx, query, 6)
 	if err != nil {
 		return err
 	}
@@ -86,11 +125,6 @@ func (y *YouTubeDownloader) Download(artist, title string, durationSec int, outp
 	if len(ranked) == 0 {
 		return fmt.Errorf("no suitable YouTube results for %q among %d candidates", query, len(candidates))
 	}
-
-	// Borrowed from the envedour-downloader bot: the android player client
-	// usually avoids YouTube's JS challenges entirely (no deno run needed),
-	// and a disabled cache keeps behaviour predictable in a sandbox.
-	args := append(y.baseExtractArgs(), "--no-progress")
 
 	// The chain passes outputPath already ending in .mp3; yt-dlp appends the
 	// real extension itself, so the template must not double it.
@@ -108,10 +142,21 @@ func (y *YouTubeDownloader) Download(artist, title string, durationSec int, outp
 		if link == "" {
 			link = "https://www.youtube.com/watch?v=" + cand.ID
 		}
-		attemptArgs := append(append([]string{}, args...),
-			"-o", template, link)
-		if err := y.run(attemptArgs); err != nil {
+		attemptLink, attemptTemplate := link, template
+		release, slotErr := acquireYTExtractSlot(ctx)
+		if slotErr != nil {
+			return slotErr
+		}
+		err := y.runAllowCookies(ctx, func(useCookies bool) []string {
+			return append(append([]string{}, y.baseExtractArgs(useCookies)...),
+				"--no-progress", "-o", attemptTemplate, attemptLink)
+		})
+		release()
+		if err != nil {
 			lastErr = err
+			if ctx.Err() != nil {
+				return err
+			}
 			continue
 		}
 		if err := ensureMP3(outputPath); err != nil {
@@ -184,7 +229,7 @@ type flatSearchCacheEntry struct {
 // concurrently and merges the results. A platform that fails is skipped; an
 // error is returned only when nothing came back at all. Identical queries
 // within the cache TTL are served without invoking yt-dlp.
-func (y *YouTubeDownloader) SearchAllPlatforms(query string, perPlatform int) ([]YTCandidate, error) {
+func (y *YouTubeDownloader) SearchAllPlatforms(ctx context.Context, query string, perPlatform int) ([]YTCandidate, error) {
 	cacheKey := fmt.Sprintf("%s|%d", strings.ToLower(strings.TrimSpace(query)), perPlatform)
 	flatSearchCacheMu.Lock()
 	if entry, ok := flatSearchCache[cacheKey]; ok && time.Now().Before(entry.expires) {
@@ -205,7 +250,7 @@ func (y *YouTubeDownloader) SearchAllPlatforms(query string, perPlatform int) ([
 	}
 	flatSearchCacheMu.Unlock()
 
-	candidates, err := y.searchAllPlatformsUncached(query, perPlatform)
+	candidates, err := y.searchAllPlatformsUncached(ctx, query, perPlatform)
 	if err != nil {
 		return nil, err
 	}
@@ -215,7 +260,7 @@ func (y *YouTubeDownloader) SearchAllPlatforms(query string, perPlatform int) ([
 	return candidates, nil
 }
 
-func (y *YouTubeDownloader) searchAllPlatformsUncached(query string, perPlatform int) ([]YTCandidate, error) {
+func (y *YouTubeDownloader) searchAllPlatformsUncached(ctx context.Context, query string, perPlatform int) ([]YTCandidate, error) {
 	type result struct {
 		candidates []YTCandidate
 		err        error
@@ -223,7 +268,7 @@ func (y *YouTubeDownloader) searchAllPlatformsUncached(query string, perPlatform
 	results := make(chan result, len(searchPlatforms))
 	for _, platform := range searchPlatforms {
 		go func(name, prefix string) {
-			cands, err := y.searchPlatform(name, prefix, query, perPlatform)
+			cands, err := y.searchPlatform(ctx, name, prefix, query, perPlatform)
 			results <- result{candidates: cands, err: err}
 		}(platform.name, platform.prefix)
 	}
@@ -251,7 +296,7 @@ func (y *YouTubeDownloader) searchAllPlatformsUncached(query string, perPlatform
 
 // searchPlatform lists search results from one platform without extracting
 // them. The print order puts the title last so pipes inside titles survive.
-func (y *YouTubeDownloader) searchPlatform(name, prefix, query string, count int) ([]YTCandidate, error) {
+func (y *YouTubeDownloader) searchPlatform(ctx context.Context, name, prefix, query string, count int) ([]YTCandidate, error) {
 	args := []string{
 		"--no-playlist",
 		"--no-warnings",
@@ -265,7 +310,7 @@ func (y *YouTubeDownloader) searchPlatform(name, prefix, query string, count int
 		"--",
 		query,
 	}
-	out, err := y.runOutput(args)
+	out, err := y.runOutput(ctx, args)
 	if err != nil {
 		return nil, err
 	}
@@ -415,7 +460,7 @@ func tokenMatches(base, token string) bool {
 // outputBase+".mp3". The page thumbnail, when available, is written to
 // outputBase+".jpg". No duration filtering happens: the user picked the exact
 // media.
-func (y *YouTubeDownloader) DownloadURL(rawURL, outputBase string) (string, string, error) {
+func (y *YouTubeDownloader) DownloadURL(ctx context.Context, rawURL, outputBase string) (string, string, error) {
 	if _, err := os.Stat(y.binPath); err != nil {
 		if _, lookErr := exec.LookPath(y.binPath); lookErr != nil {
 			return "", "", fmt.Errorf("yt-dlp binary %q not found: %w", y.binPath, lookErr)
@@ -426,18 +471,26 @@ func (y *YouTubeDownloader) DownloadURL(rawURL, outputBase string) (string, stri
 		return "", "", fmt.Errorf("only http(s) URLs are supported, got %q", rawURL)
 	}
 
-	args := append(y.baseExtractArgs(),
+	baseArgs := []string{
 		"--no-progress",
 		"--write-thumbnail", "--convert-thumbnails", "jpg",
 		// Direct user links must not be able to fill the disk.
 		"--max-filesize", strconv.FormatInt(maxDownloadBytes(), 10),
-		"-o", outputBase+".%(ext)s", rawURL)
-	if ffmpeg := strings.TrimSpace(os.Getenv("FFMPEG_BIN")); ffmpeg != "" {
-		args = append(args, "--ffmpeg-location", filepath.Dir(ffmpeg))
 	}
-	args = append(args, "-o", outputBase+".%(ext)s", rawURL)
+	if ffmpeg := strings.TrimSpace(os.Getenv("FFMPEG_BIN")); ffmpeg != "" {
+		baseArgs = append(baseArgs, "--ffmpeg-location", filepath.Dir(ffmpeg))
+	}
 
-	if err := y.run(args); err != nil {
+	release, slotErr := acquireYTExtractSlot(ctx)
+	if slotErr != nil {
+		return "", "", slotErr
+	}
+	err := y.runAllowCookies(ctx, func(useCookies bool) []string {
+		args := append(y.baseExtractArgs(useCookies), baseArgs...)
+		return append(args, "-o", outputBase+".%(ext)s", rawURL)
+	})
+	release()
+	if err != nil {
 		return "", "", err
 	}
 	mp3Path := outputBase + ".mp3"
@@ -455,7 +508,7 @@ func (y *YouTubeDownloader) DownloadURL(rawURL, outputBase string) (string, stri
 // ProbeTitle asks yt-dlp for the page title, uploader and duration without
 // downloading anything.
 func (y *YouTubeDownloader) ProbeTitle(rawURL string) (title, uploader string, durationSec int, err error) {
-	out, runErr := y.runOutput([]string{
+	out, runErr := y.runOutput(context.Background(), []string{
 		"--no-playlist", "--no-warnings", "--skip-download",
 		"--print", "%(title)s", "--print", "%(uploader)s", "--print", "%(duration)s",
 		rawURL,
@@ -478,17 +531,78 @@ func (y *YouTubeDownloader) ProbeTitle(rawURL string) (title, uploader string, d
 	return title, uploader, durationSec, nil
 }
 
-func (y *YouTubeDownloader) run(args []string) error {
-	_, err := y.runOutput(args)
+func (y *YouTubeDownloader) run(ctx context.Context, args []string) error {
+	_, err := y.runOutput(ctx, args)
 	return err
 }
 
-func (y *YouTubeDownloader) runOutput(args []string) (string, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), y.timeout)
+// runAllowCookies executes build(false) first and retries with cookies only
+// when that failure looks like a sign-in wall and a cookie jar is configured.
+// The anonymous attempt stays the default because a stale jar is worse than
+// no jar: YouTube then returns 403 for the media URL of videos that download
+// fine unauthenticated.
+func (y *YouTubeDownloader) runAllowCookies(ctx context.Context, build func(useCookies bool) []string) error {
+	err := y.run(ctx, build(false))
+	if err == nil || ctx.Err() != nil {
+		return err
+	}
+	if youtubeCookiesPath() == "" || !needsCookies(err.Error()) {
+		return err
+	}
+	log.Printf("youtube: retrying with YOUTUBE_COOKIES: %v", err)
+	if retryErr := y.run(ctx, build(true)); retryErr == nil {
+		return nil
+	}
+	return err
+}
+
+// ytExtractSlots bounds the number of concurrent yt-dlp downloads/transcodes.
+// Each extraction runs deno + ffmpeg (libmp3lame); a handful in parallel
+// saturated the 4-core Pi, pushed single runs past the timeout and left
+// orphaned children behind.
+var ytExtractSlots = make(chan struct{}, ytdlpConcurrency())
+
+func ytdlpConcurrency() int {
+	n, err := strconv.Atoi(strings.TrimSpace(os.Getenv("YTDLP_MAX_CONCURRENCY")))
+	if err != nil || n <= 0 {
+		return 2
+	}
+	return n
+}
+
+func acquireYTExtractSlot(ctx context.Context) (func(), error) {
+	select {
+	case ytExtractSlots <- struct{}{}:
+		return func() { <-ytExtractSlots }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (y *YouTubeDownloader) runOutput(parent context.Context, args []string) (string, error) {
+	ctx, cancel := context.WithTimeout(parent, y.timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, y.binPath, args...)
+	// yt-dlp spawns deno and ffmpeg children. Killing only the Python parent
+	// on timeout/cancel left them running as orphans (transcoding forever or
+	// holding the output pipe open) and piling up load. Run it in its own
+	// process group and kill the whole group; WaitDelay closes inherited pipes
+	// if a child still lingers.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = 5 * time.Second
 	output, err := cmd.CombinedOutput()
 	if err != nil {
+		// Cancellation from the caller (/stop) must stay recognisable so the
+		// chat shows "stopped" instead of a cryptic signal error.
+		if parent.Err() != nil {
+			return "", parent.Err()
+		}
 		if ctx.Err() == context.DeadlineExceeded {
 			return "", fmt.Errorf("yt-dlp timed out after %s", y.timeout)
 		}

@@ -2,6 +2,7 @@ package downloader
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -17,6 +18,18 @@ import (
 	"time"
 	"unicode"
 )
+
+// sleepContext waits for d or until ctx is cancelled.
+func sleepContext(ctx context.Context, d time.Duration) error {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
 
 // SoulseekClient downloads lossless audio from the Soulseek peer-to-peer
 // network through a local slskd instance (https://github.com/slskd/slskd).
@@ -94,8 +107,8 @@ func parseDurationSeconds(value string) (time.Duration, error) {
 // destination path without extension; the extension of the source file is
 // appended. The returned path may live on a different filesystem entry: the
 // completed download is moved out of the slskd downloads directory.
-func (s *SoulseekClient) DownloadTrack(track SoulseekTrack, outputBase string, progress func(string)) (string, error) {
-	files, responses, err := s.search(track)
+func (s *SoulseekClient) DownloadTrack(ctx context.Context, track SoulseekTrack, outputBase string, progress func(string)) (string, error) {
+	files, responses, err := s.search(ctx, track)
 	if err != nil {
 		return "", fmt.Errorf("soulseek search: %w", err)
 	}
@@ -105,7 +118,7 @@ func (s *SoulseekClient) DownloadTrack(track SoulseekTrack, outputBase string, p
 		// title alone before giving the track to the next source.
 		report(progress, "No Soulseek responses for the full query; retrying with the title only...")
 		titleOnly := SoulseekTrack{Title: track.Title, DurationSec: track.DurationSec}
-		if more, moreResponses, retryErr := s.search(titleOnly); retryErr == nil && len(more) > 0 {
+		if more, moreResponses, retryErr := s.search(ctx, titleOnly); retryErr == nil && len(more) > 0 {
 			files = append(files, more...)
 			responses += moreResponses
 		}
@@ -124,6 +137,9 @@ func (s *SoulseekClient) DownloadTrack(track SoulseekTrack, outputBase string, p
 	// until one of them accepts the transfer.
 	var lastErr error
 	for attempt, cand := range ranked {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		if attempt >= 5 {
 			break
 		}
@@ -131,11 +147,11 @@ func (s *SoulseekClient) DownloadTrack(track SoulseekTrack, outputBase string, p
 			report(progress, fmt.Sprintf("Peer @%s failed (%v); trying @%s: %s",
 				ranked[attempt-1].Username, lastErr, cand.Username, slskBaseName(cand.RemotePath)))
 		}
-		if err := s.enqueue(cand.Username, cand); err != nil {
+		if err := s.enqueue(ctx, cand.Username, cand); err != nil {
 			lastErr = fmt.Errorf("enqueue from @%s: %w", cand.Username, err)
 			continue
 		}
-		sourcePath, err := s.waitForTransfer(cand.Username, cand, progress)
+		sourcePath, err := s.waitForTransfer(ctx, cand.Username, cand, progress)
 		if err == nil {
 			outputPath := outputBase + strings.ToLower(filepath.Ext(slskBaseName(cand.RemotePath)))
 			if outputPath == outputBase {
@@ -160,8 +176,8 @@ func searchText(track SoulseekTrack) string {
 	return strings.TrimSpace(strings.Join(nonEmptyStrings(track.Artist, track.Title), " "))
 }
 
-func (s *SoulseekClient) apiGet(path string, out interface{}) error {
-	req, err := http.NewRequest(http.MethodGet, s.apiURL+path, nil)
+func (s *SoulseekClient) apiGet(ctx context.Context, path string, out interface{}) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, s.apiURL+path, nil)
 	if err != nil {
 		return err
 	}
@@ -181,8 +197,8 @@ func (s *SoulseekClient) apiGet(path string, out interface{}) error {
 	return json.NewDecoder(io.LimitReader(resp.Body, 32<<20)).Decode(out)
 }
 
-func (s *SoulseekClient) apiDelete(path string) {
-	req, err := http.NewRequest(http.MethodDelete, s.apiURL+path, nil)
+func (s *SoulseekClient) apiDelete(ctx context.Context, path string) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, s.apiURL+path, nil)
 	if err != nil {
 		return
 	}
@@ -196,13 +212,13 @@ func (s *SoulseekClient) apiDelete(path string) {
 
 // search polls a slskd search until it leaves the InProgress state and returns
 // the flattened candidate files together with the number of peer responses.
-func (s *SoulseekClient) search(track SoulseekTrack) ([]slskFile, int, error) {
+func (s *SoulseekClient) search(ctx context.Context, track SoulseekTrack) ([]slskFile, int, error) {
 	searchID := newSearchID()
 	payload, err := json.Marshal(map[string]string{"id": searchID, "searchText": searchText(track)})
 	if err != nil {
 		return nil, 0, err
 	}
-	req, err := http.NewRequest(http.MethodPost, s.apiURL+"/api/v0/searches", bytes.NewReader(payload))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, s.apiURL+"/api/v0/searches", bytes.NewReader(payload))
 	if err != nil {
 		return nil, 0, err
 	}
@@ -220,12 +236,14 @@ func (s *SoulseekClient) search(track SoulseekTrack) ([]slskFile, int, error) {
 
 	deadline := time.Now().Add(s.searchWait)
 	for {
-		time.Sleep(s.pollInterval)
+		if err := sleepContext(ctx, s.pollInterval); err != nil {
+			return nil, 0, err
+		}
 		var status struct {
 			State         string `json:"state"`
 			ResponseCount int    `json:"responseCount"`
 		}
-		if err := s.apiGet("/api/v0/searches/"+url.PathEscape(searchID), &status); err != nil {
+		if err := s.apiGet(ctx, "/api/v0/searches/"+url.PathEscape(searchID), &status); err != nil {
 			return nil, 0, err
 		}
 		if done := status.State != "" && status.State != "InProgress"; done || time.Now().After(deadline) {
@@ -234,12 +252,13 @@ func (s *SoulseekClient) search(track SoulseekTrack) ([]slskFile, int, error) {
 	}
 
 	var responses []slskResponse
-	if err := s.apiGet("/api/v0/searches/"+url.PathEscape(searchID)+"/responses", &responses); err != nil {
+	if err := s.apiGet(ctx, "/api/v0/searches/"+url.PathEscape(searchID)+"/responses", &responses); err != nil {
 		return nil, 0, err
 	}
 	// Harvested: remove the search record from slskd so its memory does not
-	// grow over a long-running instance.
-	s.apiDelete("/api/v0/searches/" + url.PathEscape(searchID))
+	// grow over a long-running instance. The delete is best-effort and must
+	// not be cancelled together with the job.
+	s.apiDelete(context.Background(), "/api/v0/searches/"+url.PathEscape(searchID))
 	files := make([]slskFile, 0, len(responses)*4)
 	for _, r := range responses {
 		for _, raw := range r.Files {
@@ -267,12 +286,12 @@ type slskQueueRequest struct {
 	Size     int64  `json:"size"`
 }
 
-func (s *SoulseekClient) enqueue(username string, file slskFile) error {
+func (s *SoulseekClient) enqueue(ctx context.Context, username string, file slskFile) error {
 	payload, err := json.Marshal([]slskQueueRequest{{Filename: file.RemotePath, Size: file.Size}})
 	if err != nil {
 		return err
 	}
-	req, err := http.NewRequest(http.MethodPost,
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		s.apiURL+"/api/v0/transfers/downloads/"+url.PathEscape(username), bytes.NewReader(payload))
 	if err != nil {
 		return err
@@ -295,7 +314,7 @@ func (s *SoulseekClient) enqueue(username string, file slskFile) error {
 // or reaches a terminal failure state. slskd removes completed transfers from
 // the queue shortly after they finish, so the downloads directory is checked
 // optimistically whenever the record disappears.
-func (s *SoulseekClient) waitForTransfer(username string, file slskFile, progress func(string)) (string, error) {
+func (s *SoulseekClient) waitForTransfer(ctx context.Context, username string, file slskFile, progress func(string)) (string, error) {
 	remotePath := file.RemotePath
 	baseName := slskBaseName(remotePath)
 	expectedSize := file.Size
@@ -308,11 +327,16 @@ func (s *SoulseekClient) waitForTransfer(username string, file slskFile, progres
 	connectDeadline := time.Now().Add(s.peerConnectWait)
 	var transferDeadline time.Time
 	for time.Now().Before(connectDeadline) || appeared {
-		time.Sleep(s.pollInterval)
+		if err := sleepContext(ctx, s.pollInterval); err != nil {
+			return "", err
+		}
 		poll++
 		seen := false
 		var users []slskUserTransfers
-		if err := s.apiGet("/api/v0/transfers/downloads", &users); err != nil {
+		if err := s.apiGet(ctx, "/api/v0/transfers/downloads", &users); err != nil {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
 			continue // transient API errors should not abort a running transfer
 		}
 		for _, u := range users {
@@ -540,7 +564,9 @@ type slskUserTransfers struct {
 }
 
 type slskDirectory struct {
-	Transfers []slskTransfer `json:"transfers"`
+	// slskd exposes the transfer list of each directory under "files" in
+	// /api/v0/transfers/downloads, the same key used by search responses.
+	Transfers []slskTransfer `json:"files"`
 }
 
 type slskTransfer struct {

@@ -54,11 +54,11 @@ func buildTagArgs(inputPath, coverPath, outputPath, artist, title string) []stri
 // embedAudioMetadata writes the Spotify artist, title and cover into the audio
 // file without re-encoding, then replaces the original. Tagging must never
 // break an upload, so any failure returns the input path untouched.
-func embedAudioMetadata(inputPath, artist, title, coverPath string) string {
+func embedAudioMetadata(ctx context.Context, inputPath, artist, title, coverPath string) string {
 	ext := filepath.Ext(inputPath)
 	outputPath := strings.TrimSuffix(inputPath, ext) + ".tagged" + strings.ToLower(ext)
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, ffmpegBin(), buildTagArgs(inputPath, coverPath, outputPath, artist, title)...)
 	if output, err := cmd.CombinedOutput(); err != nil {

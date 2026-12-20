@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"os"
@@ -143,7 +144,7 @@ func handleInlineQuery(c telebot.Context, b *telebot.Bot) error {
 // flat-search rows. The flat search results are cached, so an explicit
 // "more" request is usually instant.
 func answerInlineMore(c telebot.Context, b *telebot.Bot, query string) error {
-	cands, err := downloader.NewYouTubeDownloaderFromEnv().SearchAllPlatforms(query, 6)
+	cands, err := downloader.NewYouTubeDownloaderFromEnv().SearchAllPlatforms(context.Background(), query, 6)
 	if err != nil || len(cands) == 0 {
 		text := fmt.Sprintf("🎧 YouTube и SoundCloud ничего не дали по %q.", query)
 		if err != nil {
@@ -223,7 +224,7 @@ func inlineHintArticle(query, text string) telebot.Result {
 func handleInlineChosen(c telebot.Context, b *telebot.Bot) error {
 	ir := c.InlineResult()
 	sender := ir.Sender
-	if len(allowedUserIDs) != 0 && (sender == nil || !allowedUserIDs[sender.ID]) {
+	if len(allowedUserIDs) != 0 && (sender == nil || (!allowedUserIDs[sender.ID] && !ownerUserIDs[sender.ID])) {
 		return nil // silent: the placeholder stays a hint
 	}
 
@@ -255,6 +256,10 @@ func handleInlineChosen(c telebot.Context, b *telebot.Bot) error {
 	}
 
 	go func() {
+		ctl := startJob(c, "inline", inlineID)
+		defer ctl.finish()
+		ctx := ctl.ctx
+
 		statusBase := fmt.Sprintf("⏳ Скачиваю: %s", truncateRunes(track.Title, 50))
 		start := time.Now()
 		ticker := time.NewTicker(5 * time.Second)
@@ -271,8 +276,8 @@ func handleInlineChosen(c telebot.Context, b *telebot.Bot) error {
 		}()
 		defer close(tickerDone)
 
-		release := acquireDownloadSlot(b, inlineID, statusBase)
-		defer release()
+		// The phase helpers acquire and release the pipeline slot themselves;
+		// taking a second one here would deadlock two concurrent inline jobs.
 
 		tmpDir, tmpErr := newTempDir()
 		if tmpErr != nil {
@@ -286,8 +291,12 @@ func handleInlineChosen(c telebot.Context, b *telebot.Bot) error {
 		switch track.Kind {
 		case "spotify":
 			req := trackRequest{Artist: track.Artist, Title: track.Title, SpotifyID: track.ID, DurationSec: track.DurationSec}
-			audioPath, _, phaseErr := downloadTrackPhase(c, b, inlineID, req, tmpDir, track.Artist, track.Title, "")
+			audioPath, _, phaseErr := downloadTrackPhase(ctx, c, b, inlineID, req, tmpDir, track.Artist, track.Title, "")
 			if phaseErr != nil {
+				if isAbortError(phaseErr) {
+					setInlineStatus(downloadErrorText(phaseErr))
+					return
+				}
 				setInlineStatus("❌ Не нашлось: попробуй /yt «" + track.Title + "» в чате с ботом.")
 				return
 			}
@@ -297,8 +306,12 @@ func handleInlineChosen(c telebot.Context, b *telebot.Bot) error {
 			if !strings.HasPrefix(link, "http://") && !strings.HasPrefix(link, "https://") {
 				link = "https://www.youtube.com/watch?v=" + track.ID
 			}
-			phaseMp3, _, fileArtist, fileTitle, _, phaseTmp, phaseErr := downloadYouTubePhase(b, inlineID, link, track.Artist, track.Title, "", track.Title)
+			phaseMp3, _, fileArtist, fileTitle, _, phaseTmp, phaseErr := downloadYouTubePhase(ctx, b, inlineID, link, track.Artist, track.Title, "", track.Title)
 			if phaseErr != nil {
+				if isAbortError(phaseErr) {
+					setInlineStatus(downloadErrorText(phaseErr))
+					return
+				}
 				setInlineStatus("❌ Не скачалось с " + track.Platform + ": попробуй другую версию.")
 				return
 			}

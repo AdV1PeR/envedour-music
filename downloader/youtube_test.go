@@ -1,6 +1,15 @@
 package downloader
 
-import "testing"
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+)
 
 func candidates(ids ...string) []YTCandidate {
 	out := make([]YTCandidate, 0, len(ids))
@@ -119,5 +128,84 @@ func TestPlatformTag(t *testing.T) {
 	}
 	if PlatformTag("soundcloud") != "SC" {
 		t.Fatalf("PlatformTag(soundcloud) = %q", PlatformTag("soundcloud"))
+	}
+}
+
+func TestNeedsCookiesOnlyForAuthFailures(t *testing.T) {
+	cases := []struct {
+		err  string
+		want bool
+	}{
+		{"yt-dlp: exit status 1: ERROR: unable to download video data: HTTP Error 403: Forbidden", true},
+		{"ERROR: [youtube] x: Sign in to confirm your age", true},
+		{"ERROR: This post may not be comfortable for some audiences. Log in for access.", true},
+		{"yt-dlp timed out after 2m0s", false},
+		{"ERROR: Requested format is not available", false},
+		{"unable to download webpage: <urlopen error [Errno -3] Temporary failure in name resolution>", false},
+	}
+	for _, tc := range cases {
+		if got := needsCookies(tc.err); got != tc.want {
+			t.Errorf("needsCookies(%q) = %v, want %v", tc.err, got, tc.want)
+		}
+	}
+}
+
+func TestBaseExtractArgsDoesNotPinPlayerClient(t *testing.T) {
+	t.Setenv("YOUTUBE_COOKIES", "/tmp/test-cookies.txt")
+	anon := strings.Join(baseExtractArgsForTest(t, false), " ")
+	authed := strings.Join(baseExtractArgsForTest(t, true), " ")
+	for _, forbidden := range []string{"player_client", "android"} {
+		if strings.Contains(anon, forbidden) {
+			t.Errorf("anonymous args pin the player client: %s", anon)
+		}
+	}
+	if strings.Contains(anon, "--cookies") {
+		t.Errorf("anonymous args carry cookies: %s", anon)
+	}
+	if !strings.Contains(authed, "--cookies /tmp/test-cookies.txt") {
+		t.Errorf("cookie attempt lacks the jar: %s", authed)
+	}
+	if strings.Contains(authed, "player_client") {
+		t.Errorf("cookie attempt pins the player client: %s", authed)
+	}
+}
+
+func baseExtractArgsForTest(t *testing.T, useCookies bool) []string {
+	t.Helper()
+	return (&YouTubeDownloader{}).baseExtractArgs(useCookies)
+}
+
+func TestRunOutputKillsChildProcessGroupOnTimeout(t *testing.T) {
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "child.pid")
+	script := filepath.Join(dir, "fake-ytdlp.sh")
+	body := "#!/bin/sh\nsleep 30 &\necho $! > '" + pidFile + "'\nwait\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	y := &YouTubeDownloader{binPath: script, timeout: 700 * time.Millisecond}
+
+	_, err := y.runOutput(context.Background(), nil)
+	if err == nil || !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("expected timeout error, got %v", err)
+	}
+
+	raw, readErr := os.ReadFile(pidFile)
+	if readErr != nil {
+		t.Fatalf("child pid file missing: %v", readErr)
+	}
+	pid, atoiErr := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if atoiErr != nil || pid <= 0 {
+		t.Fatalf("bad child pid %q: %v", raw, atoiErr)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if killErr := syscall.Kill(pid, 0); killErr == syscall.ESRCH {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("child process %d survived the timeout", pid)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 }

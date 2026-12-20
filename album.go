@@ -2,6 +2,7 @@ package main
 
 import (
 	"archive/zip"
+	"context"
 	"fmt"
 	"io"
 	"log"
@@ -453,6 +454,9 @@ func handleAlbumDeliveryCallback(c telebot.Context, b *telebot.Bot, mode, rest s
 func runAlbumDelivery(c telebot.Context, b *telebot.Bot, statusMsg *telebot.Message, job *albumJob, mode string) error {
 	// A slot is held per track, not for the whole album: a 40-track run would
 	// otherwise starve single-track users for the better part of an hour.
+	ctl := startJob(c, "album", statusMsg)
+	defer ctl.finish()
+	ctx := ctl.ctx
 
 	tmpDir, err := newTempDir()
 	if err != nil {
@@ -478,12 +482,15 @@ func runAlbumDelivery(c telebot.Context, b *telebot.Bot, statusMsg *telebot.Mess
 
 	var kept []string
 	var failed []string
+	sentOk := 0
 	total := len(job.Tracks)
 
 	for i, t := range job.Tracks {
+		if ctx.Err() != nil {
+			break
+		}
 		trackStatus := fmt.Sprintf("📀 %s — %d/%d: %s...",
 			albumJobLabel(job), i+1, total, truncateRunes(t.Title, 50))
-		release := acquireDownloadSlot(b, statusMsg, trackStatus)
 		artist := t.Artist
 		if artist == "" {
 			artist = job.AlbumArtist
@@ -495,15 +502,19 @@ func runAlbumDelivery(c telebot.Context, b *telebot.Bot, statusMsg *telebot.Mess
 			base = fmt.Sprintf("%02d - track", i+1)
 		}
 		req := trackRequest{Artist: artist, Title: t.Title, DurationSec: t.DurationSec}
-		audioPath, dlErr := downloadFromChain(req, filepath.Join(albumTmp, base), func(string) {})
+
+		// The slot is acquired and released inside the helper, so a failed
+		// track can never leak it and wedge the queue.
+		audioPath, dlErr := downloadAlbumTrack(ctx, b, statusMsg, trackStatus, req,
+			filepath.Join(albumTmp, base), artist, t.Title, coverPath)
 		if dlErr != nil {
 			log.Printf("album track %d/%d failed: %v", i+1, total, dlErr)
 			failed = append(failed, fmt.Sprintf("%02d %s", i+1, truncateRunes(t.Title, 40)))
+			if ctx.Err() != nil {
+				break
+			}
 			continue
 		}
-
-		audioPath = embedAudioMetadata(audioPath, artist, t.Title, coverPath)
-		release()
 
 		if mode == "zip" {
 			kept = append(kept, audioPath)
@@ -511,17 +522,26 @@ func runAlbumDelivery(c telebot.Context, b *telebot.Bot, statusMsg *telebot.Mess
 		}
 
 		// Sequential mode: send each track right away; the slot was released
-		// above, so the upload never starves other downloads.
+		// by the helper, so the upload never starves other downloads.
 		fileName := filepath.Base(audioPath)
-		if err := uploadAudio(c, b, statusMsg, audioPath, fileName, artist, t.Title, coverPath); err != nil {
+		if err := uploadAudio(ctx, c, b, statusMsg, audioPath, fileName, artist, t.Title, coverPath); err != nil {
 			failed = append(failed, fmt.Sprintf("%02d %s", i+1, truncateRunes(t.Title, 40)))
+		} else {
+			sentOk++
 		}
 	}
+
+	stopped := ctx.Err() != nil
 
 	finalText := ""
 	switch mode {
 	case "zip":
 		if len(kept) == 0 {
+			if stopped {
+				finalText = "⏹ Остановлено."
+				_, _ = b.Edit(statusMsg, finalText)
+				return nil
+			}
 			finalText = fmt.Sprintf("❌ Ни один трек альбома скачать не удалось (%d пропущено).", len(failed))
 			_, _ = b.Edit(statusMsg, finalText)
 			return fmt.Errorf("album zip: all tracks failed")
@@ -557,14 +577,35 @@ func runAlbumDelivery(c telebot.Context, b *telebot.Bot, statusMsg *telebot.Mess
 		}
 		finalText = fmt.Sprintf("✅ Альбом готов: %d/%d треков в архиве.", len(kept), total)
 	default:
-		sent := total - len(failed)
-		finalText = fmt.Sprintf("✅ Готово: %d/%d треков отправлено.", sent, total)
+		finalText = fmt.Sprintf("✅ Готово: %d/%d треков отправлено.", sentOk, total)
+	}
+	if stopped {
+		finalText = "⏹ Остановлено.\n" + finalText
 	}
 	if len(failed) > 0 {
 		finalText += "\n⏭️ Пропущены (не нашлись/упали):\n" + strings.Join(failed, "\n")
 	}
 	_, _ = b.Edit(statusMsg, finalText)
 	return nil
+}
+
+// downloadAlbumTrack downloads and tags one album track while holding a
+// pipeline slot. The slot is always returned, even when the download fails.
+func downloadAlbumTrack(ctx context.Context, b *telebot.Bot, statusMsg telebot.Editable, statusText string, req trackRequest, outputBase, artist, title, coverPath string) (string, error) {
+	release, err := acquireDownloadSlot(ctx, b, statusMsg, statusText)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+
+	workCtx, cancel := context.WithTimeout(ctx, downloadJobTimeout())
+	defer cancel()
+
+	audioPath, err := downloadFromChain(workCtx, req, outputBase, func(string) {})
+	if err != nil {
+		return "", err
+	}
+	return embedAudioMetadata(workCtx, audioPath, artist, title, coverPath), nil
 }
 
 // zipStore packs the files into an uncompressed (store) archive: FLAC and

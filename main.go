@@ -30,6 +30,11 @@ var spotifyClient = spotify.NewSpotifyClient()
 func main() {
 	// Load .env file if it exists
 	_ = godotenv.Load()
+	initAccessLists()
+	// The limiter is rebuilt here (not only at package init) so QUEUE_MAX_WAIT
+	// and DOWNLOAD_JOB_TIMEOUT from .env are honoured.
+	dlLimiter = newDownloadLimiter(2, downloadJobTimeout()+2*time.Minute)
+	startSlotWatchdog()
 	sweepOrphanTempDirs()
 	sweepSlskDownloads()
 
@@ -78,6 +83,17 @@ func main() {
 		return c.Send(helpText)
 	}))
 
+	// /stop — cancel the caller's own running downloads in this chat (admins
+	// included). Stopping everyone's jobs is the separate /stop_all command.
+	b.Handle("/stop", guarded(func(c telebot.Context) error {
+		return handleStop(c, b)
+	}))
+
+	// /stop_all — admin-only: cancel every active download across all users.
+	b.Handle("/stop_all", guarded(func(c telebot.Context) error {
+		return handleStopAll(c, b)
+	}))
+
 	// Inline mode: @SpotiFlac_Down_Bot <query> in any chat.
 	b.Handle(telebot.OnQuery, guarded(func(c telebot.Context) error {
 		return handleInlineQuery(c, b)
@@ -103,6 +119,12 @@ func main() {
 		msg := strings.TrimSpace(c.Text())
 		if msg == "" {
 			return nil
+		}
+
+		// Slash commands are handled by their own handlers; an unknown one
+		// must not fall through to a search for the literal "/foo".
+		if strings.HasPrefix(msg, "/") {
+			return c.Send("Неизвестная команда. /help — список команд.")
 		}
 
 		// Links from streaming services go to the download flow.
@@ -334,7 +356,7 @@ func universalSearch(sc *spotify.SpotifyClient, query string) ([]foundTrack, err
 	}()
 	go func() {
 		defer wg.Done()
-		rows, err := downloader.NewYouTubeDownloaderFromEnv().SearchAllPlatforms(query, 6)
+		rows, err := downloader.NewYouTubeDownloaderFromEnv().SearchAllPlatforms(context.Background(), query, 6)
 		spotifyMu.Lock()
 		directRows, directErr = rows, err
 		spotifyMu.Unlock()
@@ -464,68 +486,50 @@ const helpText = `/help — эта справка
 Инлайн: @SpotiFlac_Down_Bot <запрос> в любом чате — поиск и скачивание прямо туда
 /yt <запрос> — поиск только по YouTube и SoundCloud (для треков, удалённых из стримингов)
 /album <запрос> — найти альбом и скачать его целиком
+/stop — остановить свои текущие загрузки в этом чате
+/stop_all — остановить все загрузки (только для администратора)
 
 В чате:
 • [SP] — официальный каталог: открывает меню скачивания
 • [YT] / [SC] — конкретная загрузка на площадке: качается одним тапом
 • у каждого трека проставляются исполнитель, обложка и длительность`
 
-// dlSem bounds heavy download pipelines (Soulseek/YouTube + ffmpeg). Two run
-// concurrently: each peaks at ~300-400 MB (yt-dlp + deno + ffmpeg), which
+// dlLimiter bounds heavy download pipelines (Soulseek/YouTube + ffmpeg). Two
+// run concurrently: each peaks at ~300-400 MB (yt-dlp + deno + ffmpeg), which
 // fits the 4 GB SBC, while CPU stays capped by CPUQuota=30%. Extra requests
 // wait in a visible queue instead of racing ffmpeg against ffmpeg.
-var dlSem = make(chan struct{}, 2)
-
-// allowedUserIDs is filled from ALLOWED_USER_IDS (comma-separated Telegram
-// user ids). When the variable is empty the bot stays open to everyone.
-var allowedUserIDs = func() map[int64]bool {
-	allowed := make(map[int64]bool)
-	for _, field := range strings.Split(strings.TrimSpace(os.Getenv("ALLOWED_USER_IDS")), ",") {
-		if id, err := strconv.ParseInt(strings.TrimSpace(field), 10, 64); err == nil && id != 0 {
-			allowed[id] = true
-		}
-	}
-	return allowed
-}()
+//
+// The limiter is rebuilt in main() after .env is loaded so the configured
+// timeouts apply; this default keeps tests and early calls working.
+var dlLimiter = newDownloadLimiter(2, downloadJobTimeout()+2*time.Minute)
 
 // acquireDownloadSlot takes one of the pipeline slots, showing a live queue
-// wait (elapsed seconds) on the status message while both slots are busy.
-// The returned release func must be called when the pipeline finishes.
-func acquireDownloadSlot(b *telebot.Bot, status telebot.Editable, busyText string) (release func()) {
-	select {
-	case dlSem <- struct{}{}:
-		return func() { <-dlSem }
-	default:
+// wait (elapsed seconds) on the status message while both slots are busy. The
+// wait is bounded by QUEUE_MAX_WAIT and aborted when ctx is cancelled.
+// The returned release func is idempotent and must be called when the
+// pipeline finishes (prefer defer).
+func acquireDownloadSlot(ctx context.Context, b *telebot.Bot, status telebot.Editable, busyText string) (release func(), err error) {
+	ticket, err := dlLimiter.acquire(ctx, b, status, busyText)
+	if err != nil {
+		return nil, err
 	}
-	_, _ = b.Edit(status, busyText+"\n⏳ Все конвейеры заняты — жду очереди...", &telebot.ReplyMarkup{})
-
-	done := make(chan struct{})
-	go func() {
-		dlSem <- struct{}{}
-		close(done)
-	}()
-
-	waited := 0
-	ticker := time.NewTicker(5 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-done:
-			return func() { <-dlSem }
-		case <-ticker.C:
-			waited += 5
-			_, _ = b.Edit(status, fmt.Sprintf("%s\n⏳ Жду очереди: %d сек...", busyText, waited), &telebot.ReplyMarkup{})
-		}
-	}
+	return ticket.Release, nil
 }
 
 // userAllowed gates handlers when an allowlist is configured.
 func userAllowed(c telebot.Context) bool {
+	sender := c.Sender()
+	if sender == nil {
+		return false
+	}
+	// Admins are always allowed, even when ALLOWED_USER_IDS excludes them.
+	if ownerUserIDs[sender.ID] {
+		return true
+	}
 	if len(allowedUserIDs) == 0 {
 		return true
 	}
-	sender := c.Sender()
-	return sender != nil && allowedUserIDs[sender.ID]
+	return allowedUserIDs[sender.ID]
 }
 
 // searchRateLimit is the minimum interval between two searches from the same
@@ -731,6 +735,10 @@ func handleLink(c telebot.Context, b *telebot.Bot, spotifyClient *spotify.Spotif
 // name, id, cover_url, duration-ms) → download chain → tagging → upload.
 // One heavy pipeline runs at a time; everything else waits here.
 func downloadAndSend(c telebot.Context, b *telebot.Bot, spotifyClient *spotify.SpotifyClient, statusMsg *telebot.Message, meta map[string]interface{}) error {
+	job := startJob(c, "track", statusMsg)
+	defer job.finish()
+	ctx := job.ctx
+
 	artist := stringFromMap(meta, "artists")
 	title := stringFromMap(meta, "name")
 	trackID := stringFromMap(meta, "id")
@@ -793,8 +801,12 @@ func downloadAndSend(c telebot.Context, b *telebot.Bot, spotifyClient *spotify.S
 	// 2. Download phase: holds a pipeline slot. The slot is released before
 	// the upload below — uploads take minutes on a tethered uplink and must
 	// not starve other downloads.
-	audioPath, coverPath, err := downloadTrackPhase(c, b, statusMsg, req, tmpDir, artist, title, coverURL)
+	audioPath, coverPath, err := downloadTrackPhase(ctx, c, b, statusMsg, req, tmpDir, artist, title, coverURL)
 	if err != nil {
+		if isAbortError(err) {
+			_, _ = b.Edit(statusMsg, downloadErrorText(err))
+			return err
+		}
 		return offerYouTubePicker(c, b, statusMsg, artist, title, durationSec, err)
 	}
 	// 3. Upload — outside the semaphore.
@@ -805,7 +817,7 @@ func downloadAndSend(c telebot.Context, b *telebot.Bot, spotifyClient *spotify.S
 	if baseName == "" {
 		baseName = fmt.Sprintf("track-%s", trackID)
 	}
-	if err := uploadAudio(c, b, statusMsg, audioPath, baseName+strings.ToLower(filepath.Ext(audioPath)), artist, title, coverPath); err != nil {
+	if err := uploadAudio(ctx, c, b, statusMsg, audioPath, baseName+strings.ToLower(filepath.Ext(audioPath)), artist, title, coverPath); err != nil {
 		return err
 	}
 	return b.Delete(statusMsg)
@@ -813,9 +825,18 @@ func downloadAndSend(c telebot.Context, b *telebot.Bot, spotifyClient *spotify.S
 
 // downloadTrackPhase runs the source chain and tags the result while holding
 // a pipeline slot.
-func downloadTrackPhase(c telebot.Context, b *telebot.Bot, status telebot.Editable, req trackRequest, tmpDir, artist, title, coverURL string) (audioPath, coverPath string, err error) {
-	release := acquireDownloadSlot(b, status, fmt.Sprintf("🎵 Found: %s - %s", artist, title))
+func downloadTrackPhase(ctx context.Context, c telebot.Context, b *telebot.Bot, status telebot.Editable, req trackRequest, tmpDir, artist, title, coverURL string) (audioPath, coverPath string, err error) {
+	busyText := fmt.Sprintf("🎵 Found: %s - %s", artist, title)
+	release, err := acquireDownloadSlot(ctx, b, status, busyText)
+	if err != nil {
+		return "", "", err
+	}
 	defer release()
+
+	// The per-job timeout starts only after the slot is acquired, so queue
+	// wait and work time are bounded independently.
+	workCtx, cancel := context.WithTimeout(ctx, downloadJobTimeout())
+	defer cancel()
 
 	baseName := sanitizeFilename(fmt.Sprintf("%s - %s", artist, title))
 	if baseName == "" {
@@ -827,7 +848,7 @@ func downloadTrackPhase(c telebot.Context, b *telebot.Bot, status telebot.Editab
 
 	// Sources, in order: Soulseek (lossless), then YouTube (MP3 320).
 	_, _ = b.Edit(status, "⬇️ Searching for a download source...")
-	audioPath, err = downloadFromChain(req, filepath.Join(tmpDir, baseName), func(text string) {
+	audioPath, err = downloadFromChain(workCtx, req, filepath.Join(tmpDir, baseName), func(text string) {
 		_, _ = b.Edit(status, text)
 	})
 	if err != nil {
@@ -843,7 +864,7 @@ func downloadTrackPhase(c telebot.Context, b *telebot.Bot, status telebot.Editab
 			log.Printf("Cover download failed: %v", err)
 		}
 	}
-	audioPath = embedAudioMetadata(audioPath, artist, title, coverPath)
+	audioPath = embedAudioMetadata(workCtx, audioPath, artist, title, coverPath)
 	return audioPath, coverPath, nil
 }
 
@@ -934,7 +955,7 @@ func cacheAudioFileID(artist, title, fileID string, durationSec int) {
 
 // uploadAudio sends the finished file to Telegram with all metadata and the
 // cover thumbnail, falling back to MP3 320 kbps when the upload is rejected.
-func uploadAudio(c telebot.Context, b *telebot.Bot, statusMsg *telebot.Message, audioPath, fileName, artist, title, coverPath string) error {
+func uploadAudio(ctx context.Context, c telebot.Context, b *telebot.Bot, statusMsg *telebot.Message, audioPath, fileName, artist, title, coverPath string) error {
 	// Telegram cannot parse the duration of a FLAC container server-side and
 	// shows "-:--" until the user saves the file, so the probed length is sent
 	// explicitly.
@@ -980,7 +1001,7 @@ func uploadAudio(c telebot.Context, b *telebot.Bot, statusMsg *telebot.Message, 
 		if envBool("FALLBACK_TO_MP3", true) {
 			mp3Path := strings.TrimSuffix(audioPath, filepath.Ext(audioPath)) + ".mp3"
 			_, _ = b.Edit(statusMsg, "⚠️ FLAC не принят Telegram. Конвертирую в MP3 320 kbps...")
-			if convertErr := convertToMP3(audioPath, mp3Path); convertErr == nil {
+			if convertErr := convertToMP3(ctx, audioPath, mp3Path); convertErr == nil {
 				defer os.Remove(mp3Path)
 				mp3Audio := &telebot.Audio{
 					File:      telebot.FromDisk(mp3Path),
@@ -1110,24 +1131,34 @@ func handleYouTubeLink(c telebot.Context, b *telebot.Bot, link string) error {
 // candidates, empty for direct links); the fallbacks apply when neither the
 // arguments nor the file's own tags provide values.
 func downloadYouTubeVideo(c telebot.Context, b *telebot.Bot, statusMsg *telebot.Message, link, artist, title, fallbackArtist, fallbackTitle string) error {
-	mp3Path, thumbPath, fileArtist, fileTitle, fileName, tmpDir, err := downloadYouTubePhase(b, statusMsg, link, artist, title, fallbackArtist, fallbackTitle)
+	job := startJob(c, "youtube", statusMsg)
+	defer job.finish()
+	ctx := job.ctx
+
+	mp3Path, thumbPath, fileArtist, fileTitle, fileName, tmpDir, err := downloadYouTubePhase(ctx, b, statusMsg, link, artist, title, fallbackArtist, fallbackTitle)
 	if err != nil {
-		_, _ = b.Edit(statusMsg, "❌ Download failed: "+err.Error())
+		_, _ = b.Edit(statusMsg, downloadErrorText(err))
 		return err
 	}
 	defer os.RemoveAll(tmpDir)
-	if err := uploadAudio(c, b, statusMsg, mp3Path, fileName, fileArtist, fileTitle, thumbPath); err != nil {
+	if err := uploadAudio(ctx, c, b, statusMsg, mp3Path, fileName, fileArtist, fileTitle, thumbPath); err != nil {
 		return err
 	}
 	return b.Delete(statusMsg)
 }
 
 // downloadYouTubePhase holds the pipeline slot for the extraction and tagging.
-func downloadYouTubePhase(b *telebot.Bot, status telebot.Editable, link, artist, title, fallbackArtist, fallbackTitle string) (mp3Path, thumbPath, fileArtist, fileTitle, fileName, tmpDir string, err error) {
+func downloadYouTubePhase(ctx context.Context, b *telebot.Bot, status telebot.Editable, link, artist, title, fallbackArtist, fallbackTitle string) (mp3Path, thumbPath, fileArtist, fileTitle, fileName, tmpDir string, err error) {
 	yt := downloader.NewYouTubeDownloaderFromEnv()
 
-	release := acquireDownloadSlot(b, status, "⬇️ Downloading from YouTube...")
+	release, err := acquireDownloadSlot(ctx, b, status, "⬇️ Downloading from YouTube...")
+	if err != nil {
+		return "", "", "", "", "", "", err
+	}
 	defer release()
+
+	workCtx, cancel := context.WithTimeout(ctx, downloadJobTimeout())
+	defer cancel()
 
 	tmpDir, err = newTempDir()
 	if err != nil {
@@ -1136,7 +1167,7 @@ func downloadYouTubePhase(b *telebot.Bot, status telebot.Editable, link, artist,
 	// NOTE: no RemoveAll here — the caller uploads the returned file and
 	// cleans the directory up afterwards.
 
-	mp3Path, thumbPath, err = yt.DownloadURL(link, filepath.Join(tmpDir, "yt-audio"))
+	mp3Path, thumbPath, err = yt.DownloadURL(workCtx, link, filepath.Join(tmpDir, "yt-audio"))
 	if err != nil {
 		return "", "", "", "", "", "", err
 	}
@@ -1161,7 +1192,7 @@ func downloadYouTubePhase(b *telebot.Bot, status telebot.Editable, link, artist,
 		fileArtist = "Unknown artist"
 	}
 
-	mp3Path = embedAudioMetadata(mp3Path, fileArtist, fileTitle, thumbPath)
+	mp3Path = embedAudioMetadata(workCtx, mp3Path, fileArtist, fileTitle, thumbPath)
 	fileName = sanitizeFilename(joinNonEmpty(" - ", fileArtist, fileTitle)) + ".mp3"
 	if fileName == ".mp3" {
 		fileName = "youtube.mp3"
@@ -1273,7 +1304,7 @@ func showYTPicker(c telebot.Context, b *telebot.Bot, artist, title string, durat
 	if query == "" {
 		query = joinNonEmpty(" ", artist, title)
 	}
-	cands, err := downloader.NewYouTubeDownloaderFromEnv().SearchAllPlatforms(query, 8)
+	cands, err := downloader.NewYouTubeDownloaderFromEnv().SearchAllPlatforms(context.Background(), query, 8)
 	if err != nil || len(cands) == 0 {
 		text := fmt.Sprintf("🔎 Ничего не нашлось для %q", query)
 		if err != nil {
@@ -1376,7 +1407,7 @@ func offerYouTubePicker(c telebot.Context, b *telebot.Bot, statusMsg *telebot.Me
 	if query == "" {
 		query = title
 	}
-	cands, err := downloader.NewYouTubeDownloaderFromEnv().SearchAllPlatforms(query, 6)
+	cands, err := downloader.NewYouTubeDownloaderFromEnv().SearchAllPlatforms(context.Background(), query, 6)
 	if err != nil || len(cands) == 0 {
 		_, _ = b.Edit(statusMsg, text)
 		return chainErr
@@ -1394,7 +1425,7 @@ func offerYouTubePicker(c telebot.Context, b *telebot.Bot, statusMsg *telebot.Me
 // offerQuerySearch gives the user platform search buttons when Spotify has
 // no results — the track may still exist on YouTube or SoundCloud.
 func offerQuerySearch(c telebot.Context, b *telebot.Bot, query string) error {
-	cands, err := downloader.NewYouTubeDownloaderFromEnv().SearchAllPlatforms(query, 6)
+	cands, err := downloader.NewYouTubeDownloaderFromEnv().SearchAllPlatforms(context.Background(), query, 6)
 	if err != nil || len(cands) == 0 {
 		text := fmt.Sprintf("No results found. 🔎 На YouTube/SoundCloud тоже ничего нет по %q.", query)
 		return c.Send(text)
@@ -1465,16 +1496,20 @@ type trackRequest struct {
 
 type downloadSource struct {
 	name     string
-	download func(req trackRequest, outputBase string, status func(string)) (string, error)
+	download func(ctx context.Context, req trackRequest, outputBase string, status func(string)) (string, error)
 }
 
 // downloadFromChain tries every configured source in order and returns the
 // path of the first file that downloads successfully and passes the duration
 // check.
-func downloadFromChain(req trackRequest, outputBase string, status func(string)) (string, error) {
+func downloadFromChain(ctx context.Context, req trackRequest, outputBase string, status func(string)) (string, error) {
 	var failures []string
 	for _, source := range downloadSources() {
-		path, err := source.download(req, outputBase, status)
+		if err := ctx.Err(); err != nil {
+			os.Remove(outputBase)
+			return "", err
+		}
+		path, err := source.download(ctx, req, outputBase, status)
 		if err == nil {
 			if verr := validateAudioDuration(path, req.DurationSec); verr != nil {
 				// Sources occasionally "succeed" with a 30-second preview, a
@@ -1489,6 +1524,9 @@ func downloadFromChain(req trackRequest, outputBase string, status func(string))
 		}
 		log.Printf("Download source %s failed: %v", source.name, err)
 		failures = append(failures, fmt.Sprintf("%s: %v", source.name, err))
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
 	}
 	return "", fmt.Errorf("all download sources failed: %s", strings.Join(failures, " | "))
 }
@@ -1519,23 +1557,23 @@ func downloadSources() []downloadSource {
 	return sources
 }
 
-func downloadViaSoulseek(req trackRequest, outputBase string, status func(string)) (string, error) {
+func downloadViaSoulseek(ctx context.Context, req trackRequest, outputBase string, status func(string)) (string, error) {
 	client, err := downloader.NewSoulseekClientFromEnv()
 	if err != nil {
 		return "", err
 	}
 	status(fmt.Sprintf("🔍 Searching Soulseek: %s - %s...", req.Artist, req.Title))
-	return client.DownloadTrack(downloader.SoulseekTrack{
+	return client.DownloadTrack(ctx, downloader.SoulseekTrack{
 		Artist:      req.Artist,
 		Title:       req.Title,
 		DurationSec: req.DurationSec,
 	}, outputBase, status)
 }
 
-func downloadViaYouTube(req trackRequest, outputBase string, status func(string)) (string, error) {
+func downloadViaYouTube(ctx context.Context, req trackRequest, outputBase string, status func(string)) (string, error) {
 	status(fmt.Sprintf("🎧 Falling back to YouTube (MP3 320): %s - %s...", req.Artist, req.Title))
 	outputPath := outputBase + ".mp3"
-	if err := downloader.NewYouTubeDownloaderFromEnv().Download(req.Artist, req.Title, req.DurationSec, outputPath); err != nil {
+	if err := downloader.NewYouTubeDownloaderFromEnv().Download(ctx, req.Artist, req.Title, req.DurationSec, outputPath); err != nil {
 		return "", err
 	}
 	return outputPath, nil
@@ -1616,8 +1654,8 @@ func isEntityTooLarge(err error) bool {
 	return strings.Contains(message, "too large")
 }
 
-func convertToMP3(inputPath, outputPath string) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+func convertToMP3(ctx context.Context, inputPath, outputPath string) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, ffmpegBin(), "-y", "-hide_banner", "-loglevel", "error",
 		"-i", inputPath, "-vn", "-map", "0:a:0", "-c:a", "libmp3lame", "-b:a", "320k", outputPath)

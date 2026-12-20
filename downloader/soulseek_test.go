@@ -1,10 +1,14 @@
 package downloader
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestSoulseekDownloadTrackLive exercises the full slskd flow (search, rank,
@@ -28,7 +32,7 @@ func TestSoulseekDownloadTrackLive(t *testing.T) {
 		DurationSec: intEnvDefault("SLSKD_TEST_DURATION", 369),
 	}
 	outputBase := filepath.Join(t.TempDir(), "out")
-	path, err := client.DownloadTrack(track, outputBase, func(s string) { t.Log(s) })
+	path, err := client.DownloadTrack(context.Background(), track, outputBase, func(s string) { t.Log(s) })
 	if err != nil {
 		t.Fatalf("DownloadTrack: %v", err)
 	}
@@ -218,5 +222,49 @@ func TestSlskRawFileLenientParsing(t *testing.T) {
 	}
 	if slskBaseName(raw.Filename) != "Y - Z.flac" || !strings.HasSuffix(raw.Filename, ".flac") {
 		t.Fatalf("base name handling broke: %q", slskBaseName(raw.Filename))
+	}
+}
+
+// TestWaitForTransferParsesSlskdFilesKey guards against the regression where
+// the bot looked for "transfers" while slskd returns the list under "files",
+// causing every queued download to be abandoned after peerConnectWait.
+func TestWaitForTransferParsesSlskdFilesKey(t *testing.T) {
+	const (
+		username   = "peer1"
+		remotePath = `Music\Artist\Album\01 Track.flac`
+		size       = 4
+	)
+	downloadsDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(downloadsDir, "01 Track.flac"), []byte("data"), 0o644); err != nil {
+		t.Fatalf("write fake download: %v", err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v0/transfers/downloads" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[{"username":"peer1","directories":[{"directory":"Music\\Artist\\Album","fileCount":1,"files":[{"filename":"Music\\Artist\\Album\\01 Track.flac","size":4,"state":"Completed, Succeeded","bytesTransferred":4}]}]}]`))
+	}))
+	defer server.Close()
+
+	client := &SoulseekClient{
+		client:          server.Client(),
+		apiURL:          server.URL,
+		downloadsDir:    downloadsDir,
+		peerConnectWait: 2 * time.Second,
+		downloadWait:    2 * time.Second,
+		pollInterval:    10 * time.Millisecond,
+	}
+	got, err := client.waitForTransfer(context.Background(), username, slskFile{
+		Username:   username,
+		RemotePath: remotePath,
+		Size:       size,
+	}, nil)
+	if err != nil {
+		t.Fatalf("waitForTransfer: %v", err)
+	}
+	if filepath.Base(got) != "01 Track.flac" {
+		t.Fatalf("waitForTransfer returned %q, want the downloaded file", got)
 	}
 }

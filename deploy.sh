@@ -13,7 +13,7 @@ CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -ldflags="-s -w" -o envedour-musi
 echo "📤 Syncing sources to $HOST (staged in /tmp/envedour-deploy)..."
 ssh "$HOST" "mkdir -p /tmp/envedour-deploy/downloader /tmp/envedour-deploy/spotify"
 ssh "$HOST" "chmod 600 $REMOTE_DIR/.env 2>/dev/null || true"
-scp -q main.go metadata.go metadata_test.go go.mod go.sum README.md .env.example build.sh envedour-music.service "$HOST:/tmp/envedour-deploy/"
+scp -q *.go go.mod go.sum README.md .env.example build.sh envedour-music.service "$HOST:/tmp/envedour-deploy/"
 scp -q downloader/*.go "$HOST:/tmp/envedour-deploy/downloader/"
 scp -q spotify/*.go "$HOST:/tmp/envedour-deploy/spotify/"
 

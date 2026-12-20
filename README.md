@@ -52,6 +52,8 @@ wrong uploads never reach you.
 | `/find <query>` | Universal search: Spotify + YouTube + SoundCloud in one list |
 | `/yt <query>` | YouTube + SoundCloud only (tracks removed from streaming) |
 | `/album <query>` | Find an album and download it whole |
+| `/stop` | Cancel your own running downloads in this chat |
+| `/stop_all` | Admin only: cancel every active download |
 | `/help` | Full reference |
 
 ## Setup
@@ -75,7 +77,11 @@ wrong uploads never reach you.
 | `DOWNLOAD_SOURCES` | Source chain, default `soulseek,youtube` |
 | `SLSKD_URL`, `SLSKD_API_KEY`, `SLSKD_DOWNLOADS_DIR` | slskd instance |
 | `YTDLP_BIN`, `FFMPEG_BIN`, `FFPROBE_BIN` | External tool paths |
+| `YOUTUBE_COOKIES` | Netscape cookie file for yt-dlp (avoids 403 / missing formats) |
 | `ALLOWED_USER_IDS` | Comma-separated Telegram user ids; empty = open bot |
+| `ADMIN_USER_IDS` | Ids allowed to run `/stop_all` (falls back to `ALLOWED_USER_IDS`) |
+| `QUEUE_MAX_WAIT` | Max time a request waits for a pipeline slot (default `15m`) |
+| `DOWNLOAD_JOB_TIMEOUT` | Max duration of one download job (default `10m`) |
 | `ENVEDOUR_TMPDIR` | Temp directory (default `/var/tmp`) |
 | `FALLBACK_TO_MP3` | Convert to MP3 when Telegram rejects FLAC |
 
